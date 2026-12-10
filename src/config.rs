@@ -10,6 +10,24 @@ use std::{
     str::FromStr,
 };
 
+const BUNDLED: &[(&str, &str)] = &[
+    ("afterglow", include_str!("../presets/afterglow.json")),
+    ("blacklight", include_str!("../presets/blacklight.json")),
+    ("ionosphere", include_str!("../presets/ionosphere.json")),
+    ("magma", include_str!("../presets/magma.json")),
+    ("orb", include_str!("../presets/orb.json")),
+    (
+        "squash-sphere",
+        include_str!("../presets/squash-sphere.json"),
+    ),
+    (
+        "stripe-a-delic",
+        include_str!("../presets/stripe-a-delic.json"),
+    ),
+    ("ultrasphere", include_str!("../presets/ultrasphere.json")),
+    ("wormhole", include_str!("../presets/wormhole.json")),
+];
+
 #[derive(Parser)]
 #[command(
     about,
@@ -47,8 +65,8 @@ pub struct Cli {
     /// List modulation sources and parameter ranges
     #[arg(long)]
     pub list_mods: bool,
-    /// Load a saved visualiser preset
-    #[arg(long, value_name = "FILE")]
+    /// Load a bundled preset by name or a saved preset from a file
+    #[arg(long, value_name = "NAME_OR_FILE")]
     pub preset: Option<String>,
     /// Save final visualiser settings to a new file on exit
     #[arg(long, value_name = "FILE")]
@@ -403,9 +421,14 @@ impl Preset {
         Ok(preset)
     }
 
-    pub fn read(path: &str) -> Result<Self> {
-        Self::from_json(&fs::read_to_string(expand_home(path))?)
-            .with_context(|| format!("could not load preset {path:?}"))
+    pub fn read(name_or_path: &str) -> Result<Self> {
+        let preset = match BUNDLED.iter().find(|(name, _)| *name == name_or_path) {
+            Some((_, json)) => Self::from_json(json),
+            None => fs::read_to_string(expand_home(name_or_path))
+                .map_err(anyhow::Error::from)
+                .and_then(|json| Self::from_json(&json)),
+        };
+        preset.with_context(|| format!("could not load preset {name_or_path:?}"))
     }
 
     pub fn apply_cli(&mut self, cli: &Cli) {
@@ -472,30 +495,17 @@ fn write_new(dest: &Path, json: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    const BUNDLED: &[(&str, &str)] = &[
-        ("afterglow", include_str!("../presets/afterglow.json")),
-        ("blacklight", include_str!("../presets/blacklight.json")),
-        ("ionosphere", include_str!("../presets/ionosphere.json")),
-        ("magma", include_str!("../presets/magma.json")),
-        ("orb", include_str!("../presets/orb.json")),
-        (
-            "squash-sphere",
-            include_str!("../presets/squash-sphere.json"),
-        ),
-        (
-            "stripe-a-delic",
-            include_str!("../presets/stripe-a-delic.json"),
-        ),
-        ("ultrasphere", include_str!("../presets/ultrasphere.json")),
-        ("wormhole", include_str!("../presets/wormhole.json")),
-    ];
-
     #[test]
     fn loads_and_round_trips_bundled_presets_without_overwriting() {
         let directory = env::temp_dir().join(format!("gloam-test-{}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
         for (name, json) in BUNDLED {
-            let preset = Preset::from_json(json).unwrap();
+            let preset = Preset::read(name).unwrap();
+            let expected = Preset::from_json(json).unwrap();
+            assert_eq!(
+                serde_json::to_value(&preset).unwrap(),
+                serde_json::to_value(&expected).unwrap()
+            );
             let path = directory.join(format!("{name} preset.json"));
             let path = path.to_str().unwrap();
             let routes = preset.settings.routes.clone();

@@ -947,7 +947,7 @@ impl App {
                 if prompt.save {
                     "Save preset as"
                 } else {
-                    "Load preset from"
+                    "Load preset by name or path"
                 }
                 .to_owned(),
                 prompt.input.preview(cols),

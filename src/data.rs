@@ -274,7 +274,7 @@ pub const HELP: &[&str] = &[
     "e / E: cycle reaction effects",
     "u: edit custom audio mappings on lab shaders",
     "w: name and save the current preset",
-    "l: load a preset by path",
+    "l: load a preset by name or path",
     "Up / Down or 0 / 9: louder / quieter",
     "m: mute / unmute",
     "{ / }: picture earlier / later by 10 ms",
