@@ -1,0 +1,144 @@
+name: Release Gloam
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref_type == 'tag'
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup update stable
+          rustup target add --toolchain stable "$TARGET"
+          cargo +stable test --locked --target "$TARGET"
+          cargo +stable build --locked --release --target "$TARGET"
+          "target/$TARGET/release/gloam" --version | grep -Fx "gloam ${GITHUB_REF_NAME#v}"
+          "target/$TARGET/release/gloam" --list-mods | grep -F carrier-rate-b
+      - name: Package archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="gloam-$GITHUB_REF_NAME-$TARGET"
+          mkdir -p "dist/$root"
+          install -m755 "target/$TARGET/release/gloam" "dist/$root/gloam"
+          cp -R LICENSE README.md presets "dist/$root/"
+          tar -czf "dist/$root.tar.gz" -C dist "$root"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+      - name: Generate and check the Homebrew formula
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash packaging/homebrew/render-formula.sh "$GITHUB_REF_NAME" dist > dist/gloam.rb
+          ruby -c dist/gloam.rb
+          (cd dist && shasum -a 256 ./*.tar.gz gloam.rb > SHA256SUMS)
+      - name: Publish GitHub release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            if [[ $(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft) == true ]]; then
+              gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+              gh release edit "$GITHUB_REF_NAME" --draft=false
+            else
+              existing=$(mktemp -d)
+              gh release download "$GITHUB_REF_NAME" --dir "$existing"
+              (cd "$existing" && shasum -a 256 --check SHA256SUMS)
+              cp "$existing/gloam.rb" dist/gloam.rb
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes --draft --title "Gloam ${GITHUB_REF_NAME#v}"
+            gh release edit "$GITHUB_REF_NAME" --draft=false
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-formula
+          path: dist/gloam.rb
+          if-no-files-found: error
+
+  update-tap:
+    needs: publish
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: homebrew-formula
+      - name: Update the Homebrew tap
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN is unset. The release contains the generated gloam.rb for the tap."
+            exit 0
+          fi
+          gh auth setup-git
+          gh repo clone londonpixelexchange/homebrew-tap tap
+          if cmp -s gloam.rb tap/Formula/gloam.rb; then exit 0; fi
+          current=$(git -C tap log -1 --format=%s -- Formula/gloam.rb)
+          if [[ "$current" =~ ^chore\(gloam\):\ bump\ to\ ([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            installed=${BASH_REMATCH[1]}
+            candidate=${GITHUB_REF_NAME#v}
+            if [[ "$installed" != "$candidate" && $(printf '%s\n' "$installed" "$candidate" | sort -V | tail -n1) == "$installed" ]]; then
+              echo "::warning::The tap already contains a newer Gloam release."
+              exit 0
+            fi
+          fi
+          cp gloam.rb tap/Formula/gloam.rb
+          git -C tap -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -am "chore(gloam): bump to ${GITHUB_REF_NAME#v}"
+          git -C tap push

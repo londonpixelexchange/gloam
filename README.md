@@ -15,65 +15,40 @@ brew install londonpixelexchange/tap/gloam
 gloam https://ice1.somafm.com/groovesalad-128-mp3
 ```
 
-Homebrew handles ffmpeg, NumPy and the audio dependencies; no setup or environment
-activation is needed.
+Homebrew installs the precompiled Gloam executable with FFmpeg and PortAudio.
+Binaries are built for Apple Silicon and Intel Macs (macOS 13 or later) and
+arm64 and x86-64 Linux (glibc 2.35 or later). Release archives are also
+available on the [GitHub releases page](https://github.com/londonpixelexchange/gloam/releases).
 
 ### From source
 
-Install Python 3.8+ and ffmpeg, then run setup once from this directory:
-
-```sh
-brew install python ffmpeg  # macOS; on Debian/Ubuntu: sudo apt install python3 python3-venv ffmpeg
-./setup
-./gloam https://ice1.somafm.com/groovesalad-128-mp3
-```
-
-Setup installs the Python dependencies in `.venv` inside this directory. Afterward,
-just run `./gloam URL_OR_FILE`: it uses that environment automatically, with no
-activation needed. You can launch it by its full path from any directory, too.
-Run `./setup` again to update dependencies or retry an interrupted installation.
-To choose a particular Python version for initial setup, use e.g. `python3.12 setup`.
-
-## Requirements
-
-- Python 3.8 or later
-- [numpy](https://numpy.org)
-- [ffmpeg](https://ffmpeg.org)
-- macOS or Linux
-
-Optional:
-
-- [sounddevice](https://python-sounddevice.readthedocs.io) for sound, and the closest sync between picture and sound. Without it, gloam falls back to ffmpeg's macOS audio output, ffplay, paplay, pw-cat, aplay or SoX's `play`.
-- [certifi](https://pypi.org/project/certifi/) to read song titles from https streams on Python builds without system certificates.
-
-If you prefer to manage your own Python environment instead of using `./setup`:
-
-```sh
-python3 -m pip install numpy sounddevice certifi
-```
+Install Rust, FFmpeg and PortAudio, then run `cargo build --locked --release`.
+The executable is `target/release/gloam`. Gloam uses FFmpeg to decode audio and
+can also play sound through ffplay, PulseAudio, PipeWire, ALSA or SoX when
+PortAudio is unavailable. Remote PLS and M3U links use curl.
 
 ## Usage
 
 ```
-./gloam https://ice1.somafm.com/groovesalad-128-mp3
-./gloam https://somafm.com/groovesalad.pls
-./gloam song.flac other.mp3          # several sources: n / b to move between them
-./gloam stations.m3u                 # a playlist of stations or files
-./gloam URL --shader sphere          # Chromatic sphere from LPX Shader Lab
-./gloam URL --palette ember --hold
-./gloam URL --react wild             # off, subtle, gentle, normal, lively, strong, wild, extreme, unhinged, or 0 to 10
-./gloam URL --ahead 180              # run the picture 180 ms ahead of the sound (default 130)
-./gloam URL --volume 60
-./gloam URL --no-sound               # the picture only
-./gloam URL --fps 15                 # cap redraws at 15 frames per second (default 30)
-./gloam URL --vignette               # fade all edges into your terminal's background
-./gloam URL --vignette 0.7           # a wider fade (0 to 1; default 0.45 when enabled)
-./gloam URL --vignette --background '#1e2030'  # use an explicit background colour
-./gloam URL --settings              # start with a panel of current settings
-./gloam URL --no-now-playing        # hide the track display
+gloam https://ice1.somafm.com/groovesalad-128-mp3
+gloam https://somafm.com/groovesalad.pls
+gloam song.flac other.mp3          # several sources: n / b to move between them
+gloam stations.m3u                 # a playlist of stations or files
+gloam URL --shader sphere          # Chromatic sphere from LPX Shader Lab
+gloam URL --palette ember --hold
+gloam URL --react wild             # off, subtle, gentle, normal, lively, strong, wild, extreme, unhinged, or 0 to 10
+gloam URL --ahead 180              # run the picture 180 ms ahead of the sound (default 130)
+gloam URL --volume 60
+gloam URL --no-sound               # the picture only
+gloam URL --fps 15                 # cap redraws at 15 frames per second (default 30)
+gloam URL --vignette               # fade all edges into your terminal's background
+gloam URL --vignette 0.7           # a wider fade (0 to 1; default 0.45 when enabled)
+gloam URL --vignette --background '#1e2030'  # use an explicit background colour
+gloam URL --settings              # start with a panel of current settings
+gloam URL --no-now-playing        # hide the track display
 ```
 
-Display options include `--full`, `--mini [C]`, `--num` and `--chunky` (cell layouts), `--256`, `--nocolour`, `--fps`, `--speed`, `--size WxH`, `--hue`, `--brightness`, `--colour` and `--white`. Run `./gloam --help` for the full list.
+Display options include `--full`, `--mini [C]`, `--num` and `--chunky` (cell layouts), `--256`, `--nocolour`, `--fps`, `--speed`, `--size WxH`, `--hue`, `--brightness`, `--colour` and `--white`. Run `gloam --help` for the full list.
 
 Use `--shader` to choose `default`, `sphere`, `sodium-fog`,
 `aurora-curtain` or `violet-glass`. Press `g` or `G` to cycle through
@@ -82,7 +57,7 @@ Switching shaders restarts the animation and restores its starting palette.
 The lab presets hold their starting palette, which is Powder by default. Use
 `p` and `P` to try other palettes, or `h` to resume automatic palette changes.
 
-Start with `./gloam URL --shader sphere`. Bass bunches the bands and briefly
+Start with `gloam URL --shader sphere`. Bass bunches the bands and briefly
 slows their movement, mids sweep them across the sphere, and treble shifts
 their direction and pulls the blue bands apart. The outline stays steady.
 Use `r` and `R` to turn the reaction up or down. Slowing the sphere also
@@ -103,7 +78,7 @@ Press Right or Left during playback to browse the bundled presets. Press `l`
 to load a preset by path, or load one when starting Gloam.
 
 ```sh
-./gloam song.flac --preset presets/ultrasphere.json
+gloam song.flac --preset presets/ultrasphere.json
 ```
 
 | Preset | Look |
@@ -126,7 +101,7 @@ effects. Add `--react off` for the preset's original motion.
 To drive individual Shader Lab parameters, repeat `--mod PARAM=SOURCE:DEPTH`:
 
 ```sh
-./gloam song.flac --shader sphere \
+gloam song.flac --shader sphere \
   --mod angle=bass:65 \
   --mod twist=mids:1.4 \
   --mod curvature=beat:0.2 \
@@ -166,7 +141,7 @@ and a leading `~`. Press Ctrl-G to cancel either prompt. You can also use
 at startup:
 
 ```sh
-./gloam another-track.flac --preset gloam-sphere.json
+gloam another-track.flac --preset gloam-sphere.json
 ```
 
 The file includes the shader, audio mappings, base levels, palette and visual adjustments.
