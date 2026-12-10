@@ -93,10 +93,12 @@ jobs:
         run: |
           set -euo pipefail
           root="gloam-v$VERSION-$TARGET"
-          mkdir -p "dist/$root/docs"
+          mkdir -p "dist/$root/docs/media"
           install -m755 dist/gloam "dist/$root/gloam"
-          cp -R LICENSE README.md presets "dist/$root/"
-          cp -R docs/media "dist/$root/docs/"
+          cp -R LICENSE presets "dist/$root/"
+          cp docs/media/gloam-logo.png "dist/$root/docs/media/"
+          media_url="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/docs/media"
+          sed -E "s@\]\(docs/media/([^)]*\.webp)\)@]($media_url/\1)@g" README.md > "dist/$root/README.md"
           tar -czf "dist/$root.tar.gz" -C dist "$root"
       - uses: actions/upload-artifact@v4
         with:
