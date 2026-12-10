@@ -8,7 +8,7 @@ mod terminal;
 use anyhow::{bail, ensure, Context, Result};
 use audio::{expand_sources, is_url, short_name, Playback};
 use clap::Parser;
-use config::{expand_home, hex_colour, Cli, Preset, Route, Settings, BUNDLED};
+use config::{expand_home, hex_colour, Cli, Preset, Route, Settings};
 use data::*;
 use reaction::{builtin_routes, ease, Analyser, Input, Reactor};
 use shader::{base_values, default_vignette, values_with_offsets, Frame, Grid, WavePhases};
@@ -313,18 +313,6 @@ fn initial_palette(shader: usize) -> usize {
     sample as usize % PALETTES.len()
 }
 
-fn bundled_index(path: &str) -> Option<usize> {
-    let requested = expand_home(path).canonicalize().ok()?;
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("presets");
-    BUNDLED.iter().position(|(name, _)| {
-        dir.join(format!("{name}.json"))
-            .canonicalize()
-            .ok()
-            .as_ref()
-            == Some(&requested)
-    })
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Visualiser,
@@ -387,7 +375,6 @@ struct App {
     view: View,
     editor: Editor,
     prompt: Option<Prompt>,
-    bundle: Option<usize>,
     note: String,
     note_until: Instant,
     info_until: Instant,
@@ -419,7 +406,7 @@ impl App {
         self.note_until = Instant::now();
     }
 
-    fn apply_preset(&mut self, preset: Preset, bundle: Option<usize>) {
+    fn apply_preset(&mut self, preset: Preset) {
         let old = std::mem::take(&mut self.visual.bases);
         self.visual = Visual::new(preset, None);
         for (index, levels) in old.into_iter().enumerate() {
@@ -427,7 +414,6 @@ impl App {
                 self.visual.bases[index] = levels;
             }
         }
-        self.bundle = bundle;
         self.editor = Editor::default();
         if self.visual.shader == 0 && self.view == View::Editor {
             self.view = View::Visualiser;
@@ -448,7 +434,7 @@ impl App {
                 } else if prompt.save {
                     self.visual.save(path)
                 } else {
-                    Preset::read(path).map(|p| self.apply_preset(p, bundled_index(path)))
+                    Preset::read(path).map(|preset| self.apply_preset(preset))
                 };
                 match result {
                     Ok(()) => {
@@ -641,25 +627,6 @@ impl App {
                 }
                 _ => {}
             }
-        }
-        if matches!(key, Key::Right | Key::Left) {
-            let bundled = self.bundle.map_or(
-                if key == Key::Right {
-                    0
-                } else {
-                    BUNDLED.len() - 1
-                },
-                |i| cycle(i, if key == Key::Right { 1 } else { -1 }, BUNDLED.len()),
-            );
-            let (name, json) = BUNDLED[bundled];
-            match Preset::from_json(json) {
-                Ok(preset) => {
-                    self.apply_preset(preset, Some(bundled));
-                    self.note(format!("{name} preset"));
-                }
-                Err(error) => self.note(format!("Could not load {name}: {error:#}")),
-            }
-            return;
         }
         let c = match key {
             Key::Up => '0',
@@ -1120,7 +1087,6 @@ fn run(cli: Cli) -> Result<()> {
         },
         editor: Editor::default(),
         prompt: None,
-        bundle: cli.preset.as_deref().and_then(bundled_index),
         note: String::new(),
         note_until: now,
         info_until: now,

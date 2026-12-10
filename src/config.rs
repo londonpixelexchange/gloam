@@ -10,13 +10,6 @@ use std::{
     str::FromStr,
 };
 
-pub const BUNDLED: &[(&str, &str)] = &[
-    ("afterglow", include_str!("../presets/afterglow.json")),
-    ("blacklight", include_str!("../presets/blacklight.json")),
-    ("ionosphere", include_str!("../presets/ionosphere.json")),
-    ("ultrasphere", include_str!("../presets/ultrasphere.json")),
-];
-
 #[derive(Parser)]
 #[command(
     about,
@@ -479,8 +472,26 @@ fn write_new(dest: &Path, json: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    const BUNDLED: &[(&str, &str)] = &[
+        ("afterglow", include_str!("../presets/afterglow.json")),
+        ("blacklight", include_str!("../presets/blacklight.json")),
+        ("ionosphere", include_str!("../presets/ionosphere.json")),
+        ("magma", include_str!("../presets/magma.json")),
+        ("orb", include_str!("../presets/orb.json")),
+        (
+            "squash-sphere",
+            include_str!("../presets/squash-sphere.json"),
+        ),
+        (
+            "stripe-a-delic",
+            include_str!("../presets/stripe-a-delic.json"),
+        ),
+        ("ultrasphere", include_str!("../presets/ultrasphere.json")),
+        ("wormhole", include_str!("../presets/wormhole.json")),
+    ];
+
     #[test]
-    fn loads_and_round_trips_legacy_presets_without_overwriting() {
+    fn loads_and_round_trips_bundled_presets_without_overwriting() {
         let directory = env::temp_dir().join(format!("gloam-test-{}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
         for (name, json) in BUNDLED {

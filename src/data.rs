@@ -261,7 +261,6 @@ pub const LAB_BASES: [[f64; PARAMETERS.len()]; 4] = [
     ],
 ];
 pub const HELP: &[&str] = &[
-    "Right / Left: next / previous bundled preset",
     "g / G: next / previous shader",
     "p / P: next / previous palette",
     "h: hold palette / resume automatic changes",

@@ -1,0 +1,30 @@
+{
+  "format": "gloam-preset",
+  "version": 1,
+  "settings": {
+    "shader": "aurora-curtain",
+    "palette": "slate",
+    "hold": true,
+    "react": 3.5,
+    "react_band": "all",
+    "react_effect": "all",
+    "speed": 1.4551915228366852,
+    "hue": 0.0,
+    "brightness": 100.0,
+    "vignette": 0.0,
+    "mod": [
+      "angle=bass-hit:359.9999999999999",
+      "speed=bass-hit:-2.2",
+      "phase=mids:-1.8",
+      "angle=treble:34",
+      "carrier-rate-b=treble-hit:0.62"
+    ]
+  },
+  "remembered_vignette": 1.0,
+  "base_levels": {
+    "bias-b": -3.73,
+    "bias-g": -1.58,
+    "bias-r": -1.43,
+    "scale": 1.06
+  }
+}

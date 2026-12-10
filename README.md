@@ -74,8 +74,8 @@ while listening.
 
 ### Presets
 
-Press Right or Left during playback to browse the bundled presets. Press `l`
-to load a preset by path, or load one when starting Gloam.
+Press `l` during playback to load a preset by path, or pass one to `--preset`
+when starting Gloam.
 
 ```sh
 gloam song.flac --preset presets/ultrasphere.json
@@ -84,9 +84,14 @@ gloam song.flac --preset presets/ultrasphere.json
 | Preset | Look |
 | --- | --- |
 | [Ultrasphere](presets/ultrasphere.json) | A slow cyan and magenta sphere that bends inward on bass hits |
+| [Squash Sphere](presets/squash-sphere.json) | A fast, colour-cycling sphere whose bands bunch up on bass hits |
+| [Orb](presets/orb.json) | A slow sphere with the Mist palette and bands that swing on bass hits |
 | [Afterglow](presets/afterglow.json) | Amber ribbons that slide sideways with the bass |
+| [Stripe-a-delic](presets/stripe-a-delic.json) | Sodium Fog stripes that swing on bass hits |
 | [Ionosphere](presets/ionosphere.json) | Blue and green curtains that bunch up with the bass and ripple with the mids |
+| [Magma](presets/magma.json) | Aurora Curtain with bass-driven rotation and a slate palette |
 | [Blacklight](presets/blacklight.json) | Saturated violet and pink folds that bend on bass hits |
+| [Wormhole](presets/wormhole.json) | A faster take on the default shader, with the Powder palette held and a stronger audio reaction |
 
 <details>
 <summary>Advanced reaction controls and custom mappings</summary>
@@ -191,7 +196,6 @@ feedback and the panels remain available while the track display is hidden.
 | `w` / `l` | name and save a preset / load a preset by path |
 | `{` / `}` | picture earlier / later against the sound, 10 ms a press |
 | `g` / `G` | next / previous shader |
-| Right / Left | next / previous bundled preset in the visualiser |
 | Right / Left | raise / lower the base value in the mapping editor. Turn pages in Help and Settings |
 | `p` / `P` | next / previous palette now |
 | `h` | hold the palette / let it change |
