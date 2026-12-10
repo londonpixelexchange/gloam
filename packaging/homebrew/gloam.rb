@@ -4,8 +4,8 @@ class Gloam < Formula
   desc "Internet radio and music player with an audio-reactive terminal visualiser"
   homepage "https://github.com/londonpixelexchange/gloam"
   url "https://github.com/londonpixelexchange/gloam.git",
-      tag:      "v1.1.1",
-      revision: "df8351c48dd6ec0d88415d52eeacb923c84c549c"
+      tag:      "v1.2.0",
+      revision: "cc32593b8ee0e79dcc3f2602f3f3934c9421cbed"
   license "MIT"
   head "https://github.com/londonpixelexchange/gloam.git", branch: "main"
 
@@ -49,7 +49,7 @@ class Gloam < Formula
       venv.pip_install Pathname.pwd
     end
     libexec.install "gloam"
-    libexec.install "presets" if File.directory?("presets")
+    libexec.install "presets"
     (bin/"gloam").write <<~SH
       #!/bin/sh
       exec "#{libexec}/bin/python" "#{libexec}/gloam" "$@"
@@ -66,6 +66,7 @@ class Gloam < Formula
       import sounddevice
       assert sounddevice.get_portaudio_version()[0] > 0
       gloam = runpy.run_path("#{libexec}/gloam")
+      gloam["load_preset"]("#{libexec}/presets/ultrasphere.json")
       field = gloam["Field"](9, 9, 1, 1, vignette=0.5, background=(17, 34, 51))
       colours, _ = field.colours(0, "ember", None, 0, 0, 100)
       np.testing.assert_array_equal(colours[0, 0], [17, 34, 51])
