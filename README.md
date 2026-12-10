@@ -1,8 +1,11 @@
 <h1><img src="docs/media/gloam-logo.png" alt="Gloam" width="340"></h1>
 
-Gloam plays internet radio and local audio in the terminal. Its visualiser reacts to the music in real time and is based on the animated background of [lpx.org.uk](https://lpx.org.uk).
+Gloam plays internet radio and local audio in the terminal. Its procedural shader visualiser reacts to the music in real time and is configurable.
 
 ![Gloam’s Orb preset reacting to audio](docs/media/orb.webp)
+
+> [!TIP]
+> Need a terminal that supports 24-bit Truecolor? Try [Moth](https://getmoth.dev/).
 
 ## Install
 
