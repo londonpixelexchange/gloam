@@ -1,0 +1,24 @@
+{
+  "format": "gloam-preset",
+  "version": 1,
+  "settings": {
+    "shader": "sodium-fog",
+    "palette": "powder",
+    "hold": true,
+    "speed": 0.82,
+    "react": 1.6,
+    "vignette": 0.4,
+    "mod": [
+      "phase=bass:0.95",
+      "warp-strength=mids:0.065",
+      "carrier-phase-r=treble:0.3"
+    ]
+  },
+  "remembered_vignette": 0.4,
+  "base_levels": {
+    "bias-r": -0.87,
+    "bias-g": -1.66,
+    "bias-b": -4.14,
+    "amplitude-b": 0.2
+  }
+}

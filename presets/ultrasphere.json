@@ -1,0 +1,24 @@
+{
+  "format": "gloam-preset",
+  "version": 1,
+  "settings": {
+    "shader": "sphere",
+    "palette": "mist",
+    "hold": true,
+    "react": 1.6,
+    "react_band": "all",
+    "react_effect": "all",
+    "speed": 0.476837158203125,
+    "hue": 120.0,
+    "brightness": 100,
+    "vignette": 1.0,
+    "mod": [
+      "warp=bass-hit:6",
+      "speed=bass-hit:-2.2",
+      "phase=mids:-1.8",
+      "angle=treble:34",
+      "carrier-rate-b=treble-hit:0.62"
+    ]
+  },
+  "remembered_vignette": 1.0
+}

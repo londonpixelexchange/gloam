@@ -49,6 +49,7 @@ class Gloam < Formula
       venv.pip_install Pathname.pwd
     end
     libexec.install "gloam"
+    libexec.install "presets" if File.directory?("presets")
     (bin/"gloam").write <<~SH
       #!/bin/sh
       exec "#{libexec}/bin/python" "#{libexec}/gloam" "$@"

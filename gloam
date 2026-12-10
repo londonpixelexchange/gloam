@@ -27,10 +27,10 @@ builds that lack system certificates.
     python3 gloam.py URL --volume 60
     python3 gloam.py URL --no-sound          the picture only
 
-Display options: --full, --mini [C], --num, --chunky (cell layouts),
+Display options: --shader, --full, --mini [C], --num, --chunky (cell layouts),
 --256, --nocolour, --fps, --speed, --size WxH, --hue, --brightness,
---colour (richness, default 0.5) and --white (0 lets over-bright cells go
-white, 1 keeps their colour). --vignette [WIDTH] fades the edges into the
+--colour (richness) and --white (amount of white in clipped highlights).
+--vignette [WIDTH] fades the edges into the
 terminal background; --background '#RRGGBB' overrides that colour. See --help.
 
 Keys while it runs:
@@ -38,7 +38,11 @@ Keys while it runs:
     up / down    louder / quieter (also 0 / 9)
     m            mute
     r / R        react more / less
+    a / A        next / previous audio band for reaction
+    e / E        next / previous reaction effect
     { / }        picture earlier / later against the sound, 10 ms a press
+    right / left next / previous bundled preset
+    g / G        next / previous shader
     p / P        next / previous palette now
     h            hold the palette / let it change
     v            toggle the vignette
@@ -47,14 +51,19 @@ Keys while it runs:
     [ / ]        darker / brighter
     < / >        colours move slower / faster (also , / .)
     i            show where the sound is going
-    ?            toggle keyboard help (Space for next page)
-    s            toggle current settings (Space for next page)
+    ?            toggle keyboard help
+    s            toggle current settings
+    Right / Left next / previous page in a pager
+    Space / f    next page in a pager (b goes back)
     t            show / hide now playing
-    q            quit (Ctrl-C works too)
+    q            close the pager or quit playback
 """
 import argparse
+import codecs
 import collections
+import glob
 import http.client
+import json
 import math
 import os
 import queue
@@ -64,6 +73,7 @@ import select
 import shutil
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import textwrap
@@ -72,6 +82,7 @@ import tty
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 
 
 def use_local_environment():
@@ -115,9 +126,12 @@ NBANDS = 24
 REACT_LEVELS = ((0.0, "off"), (0.5, "subtle"), (1.0, "gentle"), (1.6, "normal"), (2.4, "lively"),
                 (3.5, "strong"), (5.0, "wild"), (7.0, "extreme"), (10.0, "unhinged"))
 REACT_DEFAULT = 1.6
+REACT_BANDS = {"all": None, "bass": slice(0, 6), "mids": slice(6, 15), "treble": slice(15, NBANDS)}
+REACT_EFFECTS = ("all", "zoom", "colour", "speed", "phase", "warp", "band-frequency")
+MOD_SOURCES = (*REACT_BANDS, "bass-hit", "mids-hit", "treble-hit", "beat")
 PIPE_LEAD = 0.3
 AHEAD = 0.13
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 UA = f"gloam/{__version__}"
 try:
     import certifi
@@ -135,6 +149,247 @@ PALETTES = {
     "chalk": (3.0, 1.8, 4.4), "vine": (1.8, 4.0, 3.2), "moth": (3.8, 3.0, 2.2),
 }
 NAMES = list(PALETTES)
+
+# Names and limits follow the Shader Lab controls. Switches accept blends from 0 to 1.
+MOD_GROUPS = {
+    "Motion": {"speed": (-16, 16), "phase": (-25, 25), "drive": (0, 1.5), "warp": (0, 6),
+               "warp-strength": (0, 0.6)},
+    "Geometry": {
+        "scale": (0.15, 4), "frequency": (0.2, 14), "band-frequency": (0.2, 4),
+        "origin": (0, 4096), "angle": (-180, 180),
+        "twist": (-12, 12), "offset-x": (-4, 4), "offset-y": (-4, 4), "pixel": (1, 90),
+        "mirror-x": (0, 1), "mirror-y": (0, 1), "short-edge": (0, 1),
+        "viewport-origin": (0, 1), "centre-phase": (0, 1), "epsilon": (0.00001, 0.01),
+    },
+    "Lighting": {
+        "light": (0, 2), "curvature": (0, 6), "light-frequency": (0, 12),
+        "light-divisor": (0.01, 2), "first-lobe": (0, 1),
+    },
+    "Image": {
+        "saturation": (0, 3), "exposure": (0.2, 3), "opacity": (0, 1), "invert": (0, 1),
+        "vignette": (0, 1), "vignette-start": (0, 2), "vignette-end": (0.01, 2.5),
+        "vignette-power": (0.1, 6), "vignette-pre": (0, 1), "palette-mix": (0, 1),
+    },
+}
+WAVE_LIMITS = {
+    "bias": (-5, 5), "amplitude": (0, 6), "wave-rate": (0, 8), "wave-phase": (-6.284, 6.284),
+    "carrier-rate": (0, 8), "carrier-phase": (-6.284, 6.284),
+}
+WAVE_RATE_PARAMS = tuple((f"{name}-{channel}", phase, row, index)
+                         for phase, (name, row) in enumerate((("wave-rate", 2), ("carrier-rate", 4)))
+                         for index, channel in enumerate("rgb"))
+MOD_GROUPS["RGB waves"] = {f"{name}-{channel}": limits
+                           for name, limits in WAVE_LIMITS.items() for channel in "rgb"}
+MOD_LIMITS = {name: limits for group in MOD_GROUPS.values() for name, limits in group.items()}
+MOTION_REACTIONS = {"phase": ("phase", 1.8), "warp": ("warp-strength", 0.18),
+                    "band-frequency": ("band-frequency", 0.85)}
+MOTION_DEPTHS = dict(MOTION_REACTIONS.values())
+MOD_PARAMETERS = (*MOTION_DEPTHS, *(name for name in MOD_LIMITS if name not in MOTION_DEPTHS))
+
+
+def modulated(name, base, offsets):
+    if name not in offsets:
+        return base
+    lo, hi = MOD_LIMITS[name]
+    return max(lo, min(hi, base + offsets[name]))
+
+
+@dataclass(frozen=True)
+class ModRoute:
+    parameter: str
+    source: str
+    depth: float
+
+    def __str__(self):
+        return f"{self.parameter}={self.source}:{self.depth:g}"
+
+    def retarget(self, parameter):
+        def depth_scale(name):
+            lo, hi = MOD_LIMITS[name]
+            return MOTION_DEPTHS.get(name, 0.1 * (hi - lo))
+
+        lo, hi = MOD_LIMITS[parameter]
+        limit = hi - lo
+        depth = round(self.depth * depth_scale(parameter) / depth_scale(self.parameter), 12)
+        return ModRoute(parameter, self.source, max(-limit, min(limit, depth)))
+
+
+def mod_route(value):
+    name, _, route = value.partition("=")
+    source, _, depth = route.partition(":")
+    if name not in MOD_LIMITS:
+        raise argparse.ArgumentTypeError(f"unknown shader parameter {name!r}. See --list-mods")
+    if source not in MOD_SOURCES:
+        raise argparse.ArgumentTypeError(f"expected {name}=SOURCE:DEPTH. See --list-mods")
+    lo, hi = MOD_LIMITS[name]
+    try:
+        amount = float(depth)
+    except ValueError:
+        amount = math.nan
+    if not math.isfinite(amount) or abs(amount) > hi - lo:
+        raise argparse.ArgumentTypeError(f"{name} needs a finite depth between {lo - hi:g} and {hi - lo:g}")
+    return ModRoute(name, source, amount)
+
+
+def mod_help():
+    lines = ["--mod PARAM=SOURCE:DEPTH (repeat to combine mappings)",
+             "Sources: " + ", ".join(MOD_SOURCES), "",
+             "Depth is signed and uses the parameter's units. Parameter ranges:"]
+    for group, parameters in MOD_GROUPS.items():
+        lines.append(f"  {group}")
+        lines.extend(f"    {name:<18} {lo:g} to {hi:g}" for name, (lo, hi) in parameters.items())
+    return "\n".join(lines)
+
+
+PRESET_TEXT = ("shader", "palette", "react_band", "react_effect", "background")
+PRESET_NUMBERS = ("react", "speed", "hue", "brightness", "colour", "white", "vignette")
+
+
+class GloamArgumentParser(argparse.ArgumentParser):
+    reading_preset = False
+
+    def error(self, message):
+        if self.reading_preset:
+            raise ValueError(message)
+        super().error(message)
+
+    def preset_options(self, path, defaults):
+        args, keys, width, bases = load_preset(os.path.expanduser(path))
+        self.reading_preset = True
+        try:
+            options = self.parse_args([*args, "SOURCE"], namespace=argparse.Namespace(**vars(defaults)))
+        finally:
+            self.reading_preset = False
+        if bases and options.shader not in LAB_PRESETS:
+            raise ValueError("saved base levels require a lab shader")
+        return options, keys, width, bases
+
+
+def load_preset(path):
+    """Translate a saved preset to validated command-line defaults."""
+    with open(path, encoding="utf-8") as file:
+        document = json.load(file)
+    if not isinstance(document, dict) or document.get("format") != "gloam-preset" or document.get("version") != 1:
+        raise ValueError("expected a version 1 Gloam preset")
+    settings = document.get("settings")
+    allowed = (*PRESET_TEXT, *PRESET_NUMBERS, "hold", "mod")
+    if not isinstance(settings, dict) or settings.keys() - set(allowed):
+        raise ValueError("invalid preset settings")
+    args = []
+    for name, value in settings.items():
+        flag = "--" + name.replace("_", "-")
+        if name == "shader" and value in ("swirl", "original-swirl"):
+            raise ValueError("the Swirl shader has been retired")
+        if name in PRESET_TEXT and isinstance(value, str):
+            args.append(f"{flag}={value}")
+        elif name in PRESET_NUMBERS and type(value) in (int, float) and math.isfinite(value):
+            args.append(f"{flag}={value}")
+        elif name == "hold" and isinstance(value, bool):
+            args.append("--hold" if value else "--cycle")
+        elif name == "mod" and isinstance(value, list) and all(isinstance(route, str) for route in value):
+            args.extend(f"--mod={route}" for route in value)
+        else:
+            raise ValueError(f"invalid preset value for {name}")
+    width = document.get("remembered_vignette")
+    if width is not None and (type(width) not in (int, float) or not 0 < width <= 1):
+        raise ValueError("invalid saved vignette width")
+    bases = document.get("base_levels", {})
+    if not isinstance(bases, dict):
+        raise ValueError("invalid saved base levels")
+    for name, value in bases.items():
+        if name not in MOD_LIMITS or type(value) not in (int, float):
+            raise ValueError(f"invalid saved base level for {name}")
+        lo, hi = MOD_LIMITS[name]
+        if not lo <= value <= hi:
+            raise ValueError(f"base level for {name} must be between {lo:g} and {hi:g}")
+    return args, settings.keys(), width, bases
+
+
+def save_preset(path, settings, remembered_vignette, bases=None):
+    """Publish a complete preset without overwriting an existing file."""
+    path = os.path.expanduser(path)
+    directory = os.path.dirname(os.path.abspath(path))
+    document = {"format": "gloam-preset", "version": 1, "settings": settings,
+                "remembered_vignette": remembered_vignette}
+    if bases:
+        document["base_levels"] = bases
+    fd, temporary = tempfile.mkstemp(prefix=".gloam-preset-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(document, file, indent=2, allow_nan=False)
+            file.write("\n")
+        os.link(temporary, path)
+    finally:
+        os.unlink(temporary)
+
+
+@dataclass(frozen=True)
+class LabPreset:
+    speed: float
+    phase: float
+    frequency: float
+    origin: float
+    angle: float
+    light: float
+    # One row per RGB channel: bias, amplitude, modulator rate and phase, carrier rate and phase.
+    waves: tuple
+    scale: float = 1.0
+    twist: float = 0.0
+    drive: float = 0.0
+    warp: float = 0.2
+    saturation: float = 1.0
+    exposure: float = 1.0
+    curvature: float = 0.0
+    light_frequency: float = 0.9981
+    light_divisor: float = 0.833
+    first_lobe: bool = False
+    falloff: tuple = (0.0, 0.15, 1.15, 1.0, 0.0)
+    short_edge: bool = True
+    centre_phase: bool = True
+    epsilon: float = I
+    mirror_x: bool = False
+    pixel: int = 1
+    steady_motion: bool = False
+
+    @property
+    def vignette_width(self):
+        strength, inner, outer, _, _ = self.falloff
+        return (outer - inner) / outer if strength else 0.0
+
+
+# LPX Shader Lab presets. They all use the same lighting and colour equations.
+LAB_PRESETS = {
+    "sphere": LabPreset(
+        speed=3.145, phase=-0.246, frequency=2.65, origin=84, angle=45, light=0.4,
+        curvature=0.369, light_frequency=6.5, light_divisor=math.sin(2.6), first_lobe=True,
+        falloff=(1, 0.64, 0.96, 1.9, 1),
+        waves=((0.01026, 1.42132, 0, math.pi / 2, 1, 0.41413),
+               (-0.59235, 1.43719, 0, math.pi / 2, 1, 1.37044 + math.pi / 2),
+               (-2.77802, 1.43851, 0, math.pi / 2, 1, 2.25187)),
+    ),
+    "sodium-fog": LabPreset(
+        speed=0.28, phase=-4.79465, frequency=2.1, origin=7.9, angle=-104, light=0.82,
+        twist=0.65, scale=0.96, drive=0.19, warp=0.87, steady_motion=True,
+        waves=((-1, 0.85, 0.51, 0.42, 2.04, 0),
+               (-1.82, 0.53, 0.51, 0.15, 2.04, 1.5708),
+               (-4.02, 0.37, 0.48, -0.34, 1.92, 0)),
+    ),
+    "aurora-curtain": LabPreset(
+        speed=0.42, phase=-15.01939, frequency=2.62, origin=18, angle=-88, light=0.86, steady_motion=True,
+        twist=0.16, scale=0.9, drive=0.18, warp=0.92, falloff=(1, 0.62, 1.25, 1, 0),
+        waves=((-1.26, 0.35, 0.56, 0.3, 2.42, 0.5),
+               (-1.69, 0.91, 0.5, 0.5, 2.28, 1.5708),
+               (-3.88, 0.75, 0.51, 0.5, 2.1, 1.16)),
+    ),
+    "violet-glass": LabPreset(
+        speed=-0.30, phase=1.7, frequency=2.1, origin=3.9, angle=17, light=0.86,
+        twist=-0.94, drive=0.29, warp=0.9, steady_motion=True,
+        waves=((-1.01, 0.68, 0.7, 0.49, 1.41, 0.31),
+               (-1.65, 0.48, 0.65, 0.16, 1.41, 2.06),
+               (-3.66, 0.56, 0.63, 0.31, 1.41, 0.3)),
+    ),
+}
+SHADERS = ("default", *LAB_PRESETS)
 
 LAYOUTS = {"half": (1, 1), "full": (2, 2), "mini": (1, 2), "num": (3, 2), "chunky": (4, 4)}
 
@@ -164,26 +419,14 @@ def hue_matrix(degrees):
     )
 
 
-class Field:
+class VisualField:
 
-    def __init__(self, w, h, cw, ch, sat=0.5, keep_hue=0.0, vignette=0.0, background=(0, 0, 0)):
+    def __init__(self, w, h, sat, keep_hue, vignette, background):
         self.w, self.h = w, h
         self.sat = sat
         self.keep_hue = keep_hue
         self.background = background
         self.set_vignette(vignette)
-        rx = 1600.0
-        ry_rx = (h * ch) / (w * cw)
-        off = 0.1 / I / 250 / 512
-        uy = ((h - np.arange(h) - 0.5) * 2 / h - 1) * ry_rx
-        ux = (np.arange(w) + 0.5) * 2 / w - 1
-        ux, uy = np.meshgrid(ux, uy)
-        self.r = np.hypot(ux, uy)
-        self.squash = np.cos(2 * np.arctan2(uy, ux))
-        self.dark = self.darkening(self.r)
-        self.phase = np.hypot(ux + off * rx, uy + off * rx * ry_rx) + math.sin(I)
-        lo, hi = self.dark.min(), self.dark.max()
-        self.mid = (self.dark - lo) / (hi - lo or 1)
 
     def set_vignette(self, width):
         self.fade = None
@@ -196,6 +439,59 @@ class Field:
             self.fade = ((fy * fy * (3 - 2 * fy))[:, None] *
                          (fx * fx * (3 - 2 * fx))[None, :])[..., None]
 
+    def to_terminal(self, rgb, hue, bright, radial_fade=None, channel_gain=None):
+        if hue % 360:
+            rgb = rgb @ np.array(hue_matrix(hue)).T
+        if channel_gain is not None:
+            rgb = rgb * channel_gain
+        rgb = np.clip(rgb * (255 * bright / 100), 0, 255)
+        if radial_fade is not None:
+            # Lab colours already include the fade against black. Composite
+            # them as premultiplied RGB, including highlights clipped after the fade.
+            coverage = np.maximum(radial_fade[..., None], rgb.max(-1, keepdims=True) / 255)
+            rgb += np.asarray(self.background) * (1 - coverage)
+        if self.fade is not None:
+            rgb = rgb * self.fade + np.asarray(self.background) * (1 - self.fade)
+        return np.clip(rgb + 0.5, 0, 255).astype(np.uint8)
+
+    def highlights(self, rgb):
+        clipped = np.clip(rgb, 0, 1)
+        if self.keep_hue:
+            scaled = np.clip(rgb / np.maximum(rgb.max(-1), 1)[..., None], 0, 1)
+            clipped = clipped + (scaled - clipped) * self.keep_hue
+        return clipped
+
+
+def warp_coordinates(x, y, t, strength, stretch=True):
+    t *= 0.7
+    angle, radius = np.arctan2(y, x), np.hypot(x, y)
+    warp_x = (np.sin(y * 3 + t * 1.7) * np.cos(angle * 2 + t)
+              + 0.5 * np.sin(radius * 5 - t * 0.9) + 0.3 * np.cos(y * 7 + t * 2.3))
+    warp_y = (np.cos(x * 4 - t * 1.3) * np.sin(angle * 3 - t * 0.7)
+              + 0.6 * np.cos(radius * 3 + t * 1.1) + 0.4 * np.sin(x * 6 - t * 1.9))
+    scale = 1 + 2 * strength if stretch else 1
+    return (x + 1.2 * strength * warp_x) * scale, (y + 1.2 * strength * warp_y) * scale
+
+
+class Field(VisualField):
+
+    def __init__(self, w, h, cw, ch, sat=0.5, keep_hue=0.0, vignette=0.0, background=(0, 0, 0)):
+        super().__init__(w, h, sat, keep_hue, vignette, background)
+        rx = 1600.0
+        ry_rx = (h * ch) / (w * cw)
+        off = 0.1 / I / 250 / 512
+        uy = ((h - np.arange(h) - 0.5) * 2 / h - 1) * ry_rx
+        ux = (np.arange(w) + 0.5) * 2 / w - 1
+        ux, uy = self.x, self.y = np.meshgrid(ux, uy)
+        self.r = np.hypot(ux, uy)
+        self.squash = np.cos(2 * np.arctan2(uy, ux))
+        self.dark = self.darkening(self.r)
+        self.origin_x, self.origin_y = off * rx, off * rx * ry_rx
+        self.phase_centre = math.hypot(self.origin_x, self.origin_y)
+        self.phase = np.hypot(ux + self.origin_x, uy + self.origin_y) + math.sin(I)
+        lo, hi = self.dark.min(), self.dark.max()
+        self.mid = (self.dark - lo) / (hi - lo or 1)
+
     @staticmethod
     def darkening(r):
         d = 0.4 / np.cos(np.sin(r))
@@ -206,35 +502,211 @@ class Field:
         r = self.r / (size * np.exp(squash * self.squash))
         return np.stack([self.darkening(r / k) for k in channels], -1)
 
-    def colours(self, t, pal, new, sweep, hue, bright, shape=None, numeric=False):
-        ph = self.phase + t
+    def colours(self, t, pal, new, sweep, hue, bright, shape=None, numeric=False, channel_gain=None,
+                modulation=None):
+        phase = self.phase
+        if modulation:
+            warp_strength = modulated("warp-strength", 0, modulation)
+            if warp_strength:
+                x, y = warp_coordinates(self.x, self.y, t, warp_strength, stretch=False)
+                phase = np.hypot(x + self.origin_x, y + self.origin_y) + math.sin(I)
+            frequency_shift = modulated("band-frequency", 1, modulation) - 1
+            if frequency_shift:
+                phase = phase + (phase - self.phase_centre - math.sin(I)) * frequency_shift
+            phase = phase + modulated("phase", 0, modulation)
+        ph = phase + t
         dark = self.dark if shape is None else self.bent(shape)
         c = self._shade(PALETTES[pal], ph, dark)
         if new is not None:
             mix = np.clip((sweep * 1.25 - self.mid) / 0.25, 0, 1)[..., None]
             c = c * (1 - mix) + self._shade(PALETTES[new], ph, dark) * mix
-        if hue % 360:
-            c = c @ np.array(hue_matrix(hue)).T
-        c = np.clip(c * (255 * bright / 100), 0, 255)
-        if self.fade is not None:
-            c = c * self.fade + np.asarray(self.background) * (1 - self.fade)
-        c = np.clip(c + 0.5, 0, 255).astype(np.uint8)
         nums = ((ph % CYCLE) * 100 / CYCLE).astype(int) if numeric else None
-        return c, nums
+        return self.to_terminal(c, hue, bright, channel_gain=channel_gain), nums
 
     def _shade(self, par, ph, dark):
         s32, s25 = np.sin(3.2 + ph), np.sin(2.5 + ph)
         c = np.stack((par[0] + s32 * np.cos(ph * 1.5), par[1] + s25 * np.sin(ph * 1.5), par[2] + s25 * np.cos(ph * 3.5)), -1)
         c = c * (dark if dark.ndim == 3 else dark[..., None])
-        clipped = np.clip(c, 0, 1)
-        if self.keep_hue:
-            scaled = np.clip(c / np.maximum(c.max(-1), 1)[..., None], 0, 1)
-            clipped = clipped + (scaled - clipped) * self.keep_hue
-        c = clipped
+        c = self.highlights(c)
         y = c @ np.array((0.2126, 0.7152, 0.0722))
         c = np.clip(y[..., None] + (c - y[..., None]) * self.sat, 0, 1)
         return 0.9 * c + 0.0102
 
+
+class LabField(VisualField):
+    """NumPy port of the LPX Shader Lab fragment shader at terminal-cell resolution."""
+
+    GRID_PARAMS = ("scale", "short-edge", "pixel", "mirror-x", "mirror-y", "offset-x", "offset-y")
+
+    def __init__(self, w, h, cw, ch, preset, sat, keep_hue, vignette, background):
+        self.preset = preset
+        super().__init__(w, h, sat, keep_hue, vignette, background)
+        self.width, self.height = w * cw, h * ch
+        self.columns = (np.arange(w) + 0.5) * cw
+        self.rows = (h - np.arange(h) - 0.5) * ch
+        self.x, self.y = self.coordinates({})
+        self.waves = np.array(preset.waves, dtype=float).T
+        self.carrier_offset = np.array((0, math.pi / 2, 0))
+
+    def coordinates(self, offsets):
+        p = self.preset
+        width, height = self.width, self.height
+        short = modulated("short-edge", p.short_edge, offsets)
+        reference = width + short * (min(width, height) - width)
+        x, y = self.columns, self.rows
+        pixel = modulated("pixel", p.pixel, offsets)
+        if pixel > 1:
+            # Nominal CSS pixels per terminal column for the lab's pixel grid.
+            step = pixel / 8
+            x, y = [(np.floor(axis / step) + 0.5) * step for axis in (x, y)]
+        x, y = (2 * x - width) / reference, (2 * y - height) / reference
+        x = x + modulated("mirror-x", p.mirror_x, offsets) * (np.abs(x) - x)
+        y = y + modulated("mirror-y", 0, offsets) * (np.abs(y) - y)
+        scale = modulated("scale", p.scale, offsets)
+        return np.meshgrid(x / scale + modulated("offset-x", 0, offsets),
+                           y / scale + modulated("offset-y", 0, offsets))
+
+    def set_vignette(self, width):
+        if self.preset.vignette_width:
+            self.fade = None
+            self.radial_width = width
+        else:
+            super().set_vignette(width)
+            self.radial_width = 0.0
+
+    def parameter_base(self, name):
+        if name == "saturation":
+            return self.sat
+        if name in MOD_GROUPS["RGB waves"]:
+            wave, channel = name.rsplit("-", 1)
+            return float(self.waves[tuple(WAVE_LIMITS).index(wave), "rgb".index(channel)])
+        if name.startswith("vignette"):
+            strength, inner, outer, power, pre = self.preset.falloff
+            if self.radial_width:
+                inner = (1 - self.radial_width) * outer
+            else:
+                strength = 0
+            return {"vignette": strength, "vignette-start": inner, "vignette-end": outer,
+                    "vignette-power": power, "vignette-pre": pre}[name]
+        return getattr(self.preset, name.replace("-", "_"), 1 if name in ("band-frequency", "opacity") else 0)
+
+    def colours(self, t, pal, new, sweep, hue, bright, shape=None, numeric=False, modulation=None,
+                wave_phases=None, channel_gain=None):
+        p = self.preset
+        offsets = modulation or {}
+
+        def value(name, base):
+            return modulated(name, base, offsets)
+
+        x, y = self.coordinates(offsets) if any(name in offsets for name in self.GRID_PARAMS) else (self.x, self.y)
+        channel_phase = 0.0
+        if shape is not None:
+            size, squash, channels = shape
+            # Keep the lab silhouette legible even with strong audio reaction.
+            scale = size ** 0.25
+            aspect = math.exp(0.22 * squash)
+            x, y = x / (scale * aspect), y * aspect / scale
+            channel_phase = 1.1 * np.log(channels)
+        radius = np.hypot(x, y)
+        twist = value("twist", p.twist)
+        if twist:
+            angle = twist * radius
+            cos, sin = np.cos(angle), np.sin(angle)
+            x, y = cos * x - sin * y, sin * x + cos * y
+        warp_strength = value("warp-strength", 0)
+        if warp_strength:
+            x, y = warp_coordinates(x, y, t, warp_strength, stretch=False)
+        origin = value("origin", p.origin)
+        angle = math.radians(value("angle", p.angle))
+        epsilon = value("epsilon", p.epsilon)
+        viewport_origin = value("viewport-origin", 0) * 0.1 / epsilon / 250 / 512 * 8
+        origin_x = origin * math.cos(angle) + viewport_origin * self.width
+        origin_y = origin * math.sin(angle) + viewport_origin * self.height
+        x, y = x + origin_x, y + origin_y
+        strength = value("drive", p.drive) * value("warp", p.warp)
+        if strength:
+            x, y = warp_coordinates(x, y, t, strength)
+        frequency = value("frequency", p.frequency)
+        centre = value("centre-phase", p.centre_phase)
+        phase_offset = math.sin(epsilon) + value("phase", p.phase) - origin * frequency * centre
+        distance = np.hypot(x, y)
+        phase = distance * frequency + phase_offset + t
+        frequency_shift = value("band-frequency", 1) - 1
+        if frequency_shift:
+            # Changing band spacing around the centre avoids a phase jump
+            # when a preset measures distance from a far-away origin.
+            if strength:
+                origin_x, origin_y = warp_coordinates(origin_x, origin_y, t, strength)
+            phase += (distance - math.hypot(origin_x, origin_y)) * frequency * frequency_shift
+        colour_phase = phase[..., None] + channel_phase
+        waves = self.waves
+        if offsets and any(name in MOD_GROUPS["RGB waves"] for name in offsets):
+            waves = np.array([[value(f"{name}-{channel}", base) for channel, base in zip("rgb", row)]
+                              for name, row in zip(WAVE_LIMITS, waves)])
+        bias, amplitude, wave_rate, wave_phase, carrier_rate, carrier_phase = waves
+        wave_angle = colour_phase * wave_rate
+        carrier_angle = colour_phase * carrier_rate
+        if wave_phases is not None:
+            # Modulate spatial frequency about the centre and integrate the
+            # time-dependent part. Multiplying the current rate by all past
+            # animation time makes each rate change jump farther as t grows.
+            anchor = t + p.origin * p.frequency * (1 - p.centre_phase)
+            wave_angle += wave_phases[0] - anchor * (wave_rate - self.waves[2])
+            carrier_angle += wave_phases[1] - anchor * (carrier_rate - self.waves[4])
+        wave = np.sin(wave_phase + wave_angle)
+        # sin(green) is cos(green - pi/2).
+        carrier = np.cos(carrier_phase - self.carrier_offset + carrier_angle)
+        palette_mix = value("palette-mix", 0)
+        params = self.palette(pal, palette_mix)
+        if new is not None:
+            mix = sweep * sweep * (3 - 2 * sweep)
+            params += (self.palette(new, palette_mix) - params) * mix
+        rgb = params + bias + amplitude * wave * carrier
+
+        radial_wave = radius * value("curvature", p.curvature)
+        first_lobe = value("first-lobe", p.first_lobe)
+        if first_lobe:
+            radial_wave += first_lobe * (np.minimum(radial_wave, math.pi / 2) - radial_wave)
+        light_phase = (value("light", p.light) * value("light-frequency", p.light_frequency)
+                       / np.cos(np.sin(radial_wave)) + epsilon * 0.5)
+        if first_lobe:
+            light_phase += first_lobe * (np.minimum(light_phase, math.pi) - light_phase)
+        light = np.sin(light_phase) / value("light-divisor", p.light_divisor)
+        edge = None
+        strength, inner, outer, power, pre = p.falloff
+        strength = value("vignette", strength if self.radial_width else 0)
+        if strength:
+            if self.radial_width:
+                inner = (1 - self.radial_width) * outer
+            inner = value("vignette-start", inner)
+            outer = max(inner + 0.001, value("vignette-end", outer))
+            width = outer - inner
+            ramp = np.clip(1 + (radius - outer) / width, 0, 1)
+            power = value("vignette-power", power)
+            pre = value("vignette-pre", pre)
+            edge = 1 - strength + strength * (1 - ramp * ramp * (3 - 2 * ramp)) ** power
+            light *= edge ** pre
+        rgb = self.highlights(rgb * light[..., None])
+        luminance = rgb @ np.array((0.213, 0.715, 0.072))
+        saturation = value("saturation", self.sat)
+        exposure = value("exposure", p.exposure)
+        rgb = np.clip((luminance[..., None] + (rgb - luminance[..., None]) * saturation) * exposure, 0, 1)
+        invert = value("invert", 0)
+        if invert:
+            rgb += (1 - 2 * rgb) * invert
+        rgb *= value("opacity", 1)
+        if edge is not None:
+            rgb *= (edge ** (1 - pre))[..., None]
+        nums = ((phase % math.tau) * 100 / math.tau).astype(int) if numeric else None
+        return self.to_terminal(rgb, hue, bright, radial_fade=edge, channel_gain=channel_gain), nums
+
+    @staticmethod
+    def palette(name, mix):
+        params = np.array(PALETTES[name])
+        if mix:
+            next_name = NAMES[(NAMES.index(name) + 1) % len(NAMES)]
+            params += (np.array(PALETTES[next_name]) - params) * mix
+        return params
 
 class Renderer:
     """Cache visible cells and write changed runs, or full frames for dense changes."""
@@ -375,32 +847,50 @@ def background_reply(sequence):
 
 
 HELP_KEYS = (
-    "p / P: next / previous palette", "h: hold palette / resume automatic changes",
+    "Right / Left: next / previous bundled preset", "g / G: next / previous shader",
+    "p / P: next / previous palette",
+    "h: hold palette / resume automatic changes",
     "v: toggle vignette", "( / ): narrower / wider vignette",
     "[ / ]: darker / brighter", "+ / -: rotate hue forward / backward",
     "< / > or , / .: slower / faster colours", "r / R: react more / less",
+    "a / A: change reaction band or selected mapping source", "e / E: cycle reaction effects",
+    "u: edit custom audio mappings on lab shaders",
+    "w: name and save the current preset", "l: load a preset by path",
     "Up / Down or 0 / 9: louder / quieter", "m: mute / unmute",
     "{ / }: picture earlier / later by 10 ms", "n / b: next / previous source",
     "t: show / hide now playing", "i: show audio output information",
-    "s: toggle current settings", "?: toggle help", "Space: next panel page",
-    "x: close panel", "q or Ctrl-C: quit",
+    "s: toggle current settings", "?: toggle help", "Right, Space or f: next page",
+    "Left or b: previous page", "q / x: close pager", "q: quit from the visualiser",
 )
+
+
+def panel_lines(entries, cols):
+    return [line for entry in entries for line in (textwrap.wrap(entry, width=cols) or [""])]
 
 
 def render_panel(title, entries, cols, rows, page=0, note=""):
     """Wrap and paginate help/settings without writing outside the terminal."""
     cols, rows = max(1, cols), max(1, rows)
-    lines = []
-    for entry in entries:
-        lines.extend(textwrap.wrap(entry, width=cols) or [""])
+    lines = panel_lines(entries, cols)
     capacity = max(1, rows - 2)
     pages = max(1, math.ceil(len(lines) / capacity))
-    page %= pages
+    page = max(0, min(page, pages - 1))
     body = lines[page * capacity:(page + 1) * capacity]
-    footer = note.strip() or f"{page + 1}/{pages} Space: next  x: close"
+    footer = note.strip() or f"{page + 1}/{pages}  q: close  Space/f: next  b: back"
     visible = ([title] + body + [""] * capacity)[:max(0, rows - 1)] + [footer]
     return ESC + "[0m" + "".join(f"{ESC}[{y + 1};1H{ESC}[2K{line[:cols]}"
                                   for y, line in enumerate(visible))
+
+
+def render_preset_prompt(action, path, error, cols, rows):
+    label = "Save preset as: " if action == "w" else "Load preset path: "
+    line = label + path + "_"
+    if len(line) > cols and cols > len(label) + 1:
+        line = label + "…" + line[-(cols - len(label) - 1):]
+    detail = error or "Enter: confirm   Ctrl-U: clear   Ctrl-G: cancel"
+    lines = (line, detail)[:max(1, rows)]
+    return ESC + "[0m" + "".join(f"{ESC}[{y};1H{ESC}[2K{text[:cols]}"
+                                 for y, text in enumerate(lines, max(1, rows - len(lines) + 1)))
 
 
 class Analyser:
@@ -451,6 +941,166 @@ def follow(x, target, dt, rise, fall):
     return ease(x, target, dt, np.where(target > x, rise, fall))
 
 
+class ModEditor:
+    def __init__(self):
+        self.index = 0
+        self.draft = None
+        self.adding = False
+        self.error = ""
+
+    def handle(self, key, routes):
+        """Return edited routes, or None for editor navigation."""
+        self.error = ""
+        if self.draft is not None:
+            if key in ("\r", "\n"):
+                try:
+                    edited = mod_route(self.draft)
+                except argparse.ArgumentTypeError as error:
+                    self.error = str(error)
+                    return None
+                self.draft = None
+                self.adding = False
+                return routes[:self.index] + [edited] + routes[self.index + 1:]
+            if key in ("\x7f", "\b"):
+                self.draft = self.draft[:-1]
+            elif key == "\x15":
+                self.draft = ""
+            elif len(key) == 1 and key.isprintable() and len(self.draft) < 128:
+                self.draft += key
+            return None
+        if key == "n":
+            self.index = len(routes)
+            self.draft = ""
+            self.adding = True
+        elif routes:
+            route = routes[self.index]
+            if key in "jk":
+                self.index = (self.index + (1 if key == "j" else -1)) % len(routes)
+            elif key in "pP":
+                step = 1 if key == "p" else -1
+                position = (MOD_PARAMETERS.index(route.parameter) + step) % len(MOD_PARAMETERS)
+                return routes[:self.index] + [route.retarget(MOD_PARAMETERS[position])] + routes[self.index + 1:]
+            elif key in "aA":
+                step = 1 if key == "a" else -1
+                source = MOD_SOURCES[(MOD_SOURCES.index(route.source) + step) % len(MOD_SOURCES)]
+                return routes[:self.index] + [ModRoute(route.parameter, source, route.depth)] + routes[self.index + 1:]
+            elif key in "+=-":
+                lo, hi = MOD_LIMITS[route.parameter]
+                limit = hi - lo
+                step = 10 ** math.floor(math.log10(limit / 40))
+                depth = max(-limit, min(limit, round(route.depth + (step if key != "-" else -step), 12)))
+                return routes[:self.index] + [ModRoute(route.parameter, route.source, depth)] + routes[self.index + 1:]
+            elif key in ("\r", "\n"):
+                self.draft = f"{route.parameter}={route.source}:{route.depth!r}"
+            elif key == "d":
+                routes = routes[:self.index] + routes[self.index + 1:]
+                self.index = max(0, min(self.index, len(routes) - 1))
+                return routes
+        return None
+
+    def overlay(self, routes, cols, rows, feedback, base=0):
+        width = max(1, min(cols - 1, 68))
+        if self.draft is not None:
+            draft = "> " + self.draft + "_"
+            if len(draft) > width:
+                draft = "…" + draft[-max(1, width - 1):]
+            lines = (draft, self.error or "Enter: apply   Ctrl-U: clear   Ctrl-G: cancel",
+                     "PARAM=SOURCE:DEPTH", "Sources: " + ", ".join(MOD_SOURCES))
+        else:
+            selected = f"{self.index + 1}/{len(routes)}  {routes[self.index]}  |  Base {base:g}"
+            lines = (selected, feedback, "Right/Left or ]/[ base  0 reset  +/- depth  p/P parameter",
+                     "j/k map  a/A source  Enter edit  n add  d remove  w save  q close")
+        visible = lines[:max(1, rows)]
+        top = max(1, rows - len(visible) + 1)
+        return ESC + "[0m" + "".join(
+            f"{ESC}[{row};1H{line[:width]:{width}}" for row, line in enumerate(visible, top)
+        )
+
+    def cancel(self, routes):
+        self.draft = None
+        self.adding = False
+        self.index = max(0, min(self.index, len(routes) - 1))
+
+
+def modulation_input(analyser, beat, source):
+    if source == "all":
+        return analyser.loud
+    if source == "beat":
+        return float(beat)
+    band, _, event = source.partition("-")
+    signal = analyser.flux if event else analyser.bands
+    return float(signal[REACT_BANDS[band]].max())
+
+
+class Modulation:
+    def __init__(self, routes, attack=0.035):
+        self.attack = attack
+        self.levels, self.peaks = {}, {}
+        self.wave_phases = np.zeros((2, 3))
+        self.set_routes(routes)
+
+    def set_routes(self, routes):
+        self.routes = list(routes)
+        self.levels = {route.source: self.levels.get(route.source, 0.0) for route in self.routes}
+        self.peaks = {source: self.peaks.get(source, 0.0) for source in self.levels
+                      if source == "beat" or source.endswith("-hit")}
+
+    def reset_wave_phases(self):
+        self.wave_phases.fill(0)
+
+    def advance_wave_phases(self, preset, offsets, advance):
+        has_rate_offset = False
+        for name, phase, row, channel in WAVE_RATE_PARAMS:
+            if name not in offsets:
+                continue
+            has_rate_offset = True
+            base = preset.waves[channel][row]
+            delta = modulated(name, base, offsets) - base
+            self.wave_phases[phase, channel] = (self.wave_phases[phase, channel] + advance * delta) % math.tau
+        return self.wave_phases if has_rate_offset or self.wave_phases.any() else None
+
+    def update(self, analyser, beat, dt, reaction):
+        for source, level in self.levels.items():
+            target = modulation_input(analyser, beat, source)
+            if source in self.peaks:
+                # Let a one-frame hit ring through the attack envelope.
+                target = max(target, self.peaks[source] * math.exp(-dt / 0.065))
+                self.peaks[source] = target
+            attack = 0.065 if source in self.peaks else self.attack
+            self.levels[source] = float(follow(level, target, dt, attack, 0.22))
+
+        offsets = {}
+        if reaction:
+            gain = reaction / REACT_DEFAULT
+            for route in self.routes:
+                delta = route.depth * self.levels[route.source] * gain
+                offsets[route.parameter] = offsets.get(route.parameter, 0) + delta
+        return offsets
+
+
+def sphere_reaction(band):
+    """Move the bands inside the sphere while keeping its outline steady."""
+    def source(default):
+        if band == "all":
+            return default
+        return band + "-hit" if default.endswith("-hit") else band
+
+    return Modulation([
+        ModRoute("frequency", source("bass-hit"), 2.25),
+        ModRoute("speed", source("bass-hit"), -2.2),
+        ModRoute("phase", source("mids"), -1.8),
+        ModRoute("angle", source("treble"), 34),
+        ModRoute("carrier-rate-b", source("treble-hit"), 0.62),
+    ])
+
+
+def motion_reaction(effect, band):
+    if effect in MOTION_REACTIONS:
+        parameter, depth = MOTION_REACTIONS[effect]
+        return Modulation([ModRoute(parameter, band, depth)], attack=0.09)
+    return None
+
+
 class Spring:
 
     def __init__(self, hz, damping):
@@ -479,21 +1129,32 @@ class Reaction:
         self.channels = [Spring(3.0, 0.35) for _ in self.CHANNELS]
         self.drift = np.zeros(2 + len(self.CHANNELS))
 
-    def update(self, an, beat, dt, react):
+    def update(self, an, beat, dt, react, band="all"):
         self.bands = follow(self.bands, an.bands, dt, 0.03, 0.18)
-        self.level = float(follow(self.level, an.loud, dt, 0.05, 0.4))
+        selected = REACT_BANDS[band]
+        loud = an.loud if selected is None else float(self.bands[selected].max())
+        self.level = float(follow(self.level, loud, dt, 0.05, 0.4))
         if not react:
             self.pace = ease(self.pace, 1.0, dt, 0.5)
             return self.pace, None
+
+        def energy(lo, hi):
+            if selected is not None:
+                return loud, float(an.flux[selected].max())
+            return float(self.bands[lo:hi].mean()), float(an.flux[lo:hi].mean())
+
         self.pace = ease(self.pace, 0.6 + 0.9 * min(react, 2.5) * self.level, dt, 0.3)
-        self.size.v += react * (7.0 * float(an.flux[:4].mean()) + (3.5 if beat else 0.0))
-        sway = [self.size.update(0.3 * react * float(self.bands[:4].mean()), dt)]
-        lo, hi = self.SQUASH
-        self.squash.v += react * 4.0 * float(an.flux[lo:hi].mean())
-        sway.append(self.squash.update(0.3 * react * float(self.bands[lo:hi].mean()), dt))
+        level, flux = energy(0, 4)
+        kick = 3.5 if beat and band in ("all", "bass") else 0.0
+        self.size.v += react * (7.0 * flux + kick)
+        sway = [self.size.update(0.3 * react * level, dt)]
+        level, flux = energy(*self.SQUASH)
+        self.squash.v += react * 4.0 * flux
+        sway.append(self.squash.update(0.3 * react * level, dt))
         for spring, (lo, hi) in zip(self.channels, self.CHANNELS):
-            spring.v += react * 8.0 * float(an.flux[lo:hi].mean())
-            sway.append(spring.update(0.25 * react * float(self.bands[lo:hi].mean()), dt))
+            level, flux = energy(lo, hi)
+            spring.v += react * 8.0 * flux
+            sway.append(spring.update(0.25 * react * level, dt))
         sway = np.array(sway)
         self.drift = ease(self.drift, sway, dt, 2.5)
         sway = sway - self.drift
@@ -502,6 +1163,30 @@ class Reaction:
         channels = [math.exp(lim * math.tanh(x / lim)) for x in sway[2:]]
         size = math.exp(1.5 * lim * math.tanh(sway[0] / (1.5 * lim)))
         return self.pace, (size, squash, channels)
+
+
+class SpectrumReaction:
+    bands = ("bass", "mids", "treble")
+
+    def __init__(self):
+        self.levels = np.zeros(3)
+
+    def update(self, analyser, dt, amount, selected):
+        target = np.array([float(analyser.bands[REACT_BANDS[band]].max())
+                           if selected in ("all", band) else 0.0 for band in self.bands])
+        self.levels = follow(self.levels, target, dt, 0.09, 0.28)
+        return 1 + self.levels * min(1.25, 0.75 * amount / REACT_DEFAULT)
+
+
+def reaction_effect(pace, shape, effect, steady_motion=False):
+    """Select which parts of the audio reaction reach the renderer."""
+    if steady_motion and effect == "all":
+        return 1 + 0.3 * (pace - 1), None
+    if shape is None or effect == "all":
+        return pace, shape
+    if effect == "zoom":
+        return 1.0, (shape[0], 0.0, (1.0, 1.0, 1.0))
+    return pace, None
 
 
 def is_url(s):
@@ -879,7 +1564,7 @@ class Player:
                     pass
 
 
-ARROWS = {"A": "0", "B": "9"}
+ARROWS = {"A": "0", "B": "9", "C": "right", "D": "left"}
 
 
 class Keys:
@@ -923,19 +1608,35 @@ class Keys:
 
 
 def main():
-    ap = argparse.ArgumentParser(prog="gloam", description="An internet radio and music player for the terminal, "
-                                 "with a visualiser based on the lpx.org.uk background.")
+    ap = GloamArgumentParser(prog="gloam", description="An internet radio and music player for the terminal, "
+                                 "with a visualiser based on the lpx.org.uk background.",
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog="While playing, press ? for keyboard help or s for current settings.")
     ap.add_argument("--version", action="version", version=f"gloam {__version__}")
     ap.add_argument("sources", nargs="+", metavar="URL_OR_FILE", help="streams, files or playlists")
-    ap.add_argument("--palette", choices=NAMES, help="palette to start on (default random)")
-    ap.add_argument("--hold", action="store_true", help="stay on the palette")
+    ap.add_argument("--shader", choices=SHADERS,
+                    help="visualiser shader (default: sphere with --mod, otherwise default)")
+    ap.add_argument("--palette", choices=NAMES, help="starting palette (random for default, powder for lab shaders)")
+    palette_mode = ap.add_mutually_exclusive_group()
+    palette_mode.add_argument("--hold", action="store_true", default=None, help="stay on the palette")
+    palette_mode.add_argument("--cycle", action="store_false", dest="hold", help="automatically change palettes")
     ap.add_argument("--react", default=str(REACT_DEFAULT), metavar="LEVEL",
                     help="how much it reacts: a number 0 to 10, or " + ", ".join(n for _, n in REACT_LEVELS))
+    ap.add_argument("--react-band", choices=REACT_BANDS, default="all",
+                    help="which part of the audio drives the reaction (default: all)")
+    ap.add_argument("--react-effect", choices=REACT_EFFECTS, default="all",
+                    help="what the reaction changes on screen (default: all)")
+    ap.add_argument("--mod", action="append", type=mod_route, default=[], metavar="PARAM=SOURCE:DEPTH",
+                    help="map an audio source to a Shader Lab parameter (repeatable)")
+    ap.add_argument("--list-mods", action="version", version=mod_help(),
+                    help="list modulation sources and parameter ranges")
+    ap.add_argument("--preset", metavar="FILE", help="load a saved Gloam visualiser preset")
+    ap.add_argument("--save-preset", metavar="FILE", help="save the final visualiser settings to a new file on exit")
     ap.add_argument("--ahead", type=float, default=AHEAD * 1000, metavar="MS",
                     help=f"how far the picture runs ahead of the sound (default {AHEAD * 1000:.0f})")
     ap.add_argument("--volume", type=int, default=100, help="percent, 0 to 200")
-    ap.add_argument("--colour", type=float, default=0.5, help="how rich the colours are: 0.5 is the site's")
-    ap.add_argument("--white", type=float, default=0.5, help="0 lets bright cells go white as on the site, 1 keeps their colour")
+    ap.add_argument("--colour", type=float, help="colour richness (default 0.5 or the lab preset's value)")
+    ap.add_argument("--white", type=float, help="amount of white in clipped highlights (0 to 1)")
     ap.add_argument("--no-sound", action="store_true", help="show the picture without playing the sound")
     ap.add_argument("--latency", type=float, metavar="MS",
                     help="your sound output's latency, if gloam's estimate is off")
@@ -949,17 +1650,37 @@ def main():
                     help="maximum frames per second (default 30; try 15 for slower terminals)")
     ap.add_argument("--no-sync", action="store_true",
                     help="disable synchronized terminal updates (enabled by default)")
-    ap.add_argument("--speed", type=float, default=1.0, help="times the site's speed")
+    ap.add_argument("--speed", type=float, default=1.0, help="multiplier for the shader's animation speed")
     ap.add_argument("--size", metavar="WxH", help="fixed size in characters")
     ap.add_argument("--hue", type=float, default=0.0, help="turn the colours this many degrees")
     ap.add_argument("--brightness", type=int, default=100, help="percent, 20 to 200")
-    ap.add_argument("--vignette", nargs="?", const=0.45, default=0.0, type=vignette_width,
-                    metavar="WIDTH", help="fade edges into the terminal background; width 0 to 1 (default 0.45 when enabled)")
+    ap.add_argument("--vignette", nargs="?", const=0.45, type=vignette_width,
+                    metavar="WIDTH", help="set fade width from 0 (off) to 1 (0.45 if no width is given)")
     ap.add_argument("--background", type=hex_colour, metavar="HEX",
-                    help="override vignette background, e.g. '#1e2030' (default auto-detect, or black)")
+                    help="override the background for edge fades, e.g. '#1e2030' (default auto-detect, or black)")
     ap.add_argument("--settings", action="store_true", help="start with the current settings panel (s toggles it)")
     ap.add_argument("--no-now-playing", action="store_true", help="hide the track display (t toggles it)")
     a = ap.parse_args()
+    preset_defaults = ap.parse_args(["SOURCE"])
+    bundled_presets = sorted(glob.glob(os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                                                     "presets", "*.json")))
+    bundled_index = None
+    saved_width = None
+    bases_by_shader = {}
+    if a.preset:
+        try:
+            loaded, keys, saved_width, saved_bases = ap.preset_options(a.preset, preset_defaults)
+        except (OSError, ValueError, OverflowError) as e:
+            ap.error(f"could not load {a.preset!r}: {e}")
+        if saved_bases:
+            bases_by_shader[loaded.shader] = saved_bases
+        path = os.path.realpath(os.path.expanduser(a.preset))
+        if path in bundled_presets:
+            bundled_index = bundled_presets.index(path)
+        ap.set_defaults(**{key: getattr(loaded, key) for key in keys})
+        a = ap.parse_args()
+    if a.save_preset and os.path.lexists(os.path.expanduser(a.save_preset)):
+        ap.error(f"preset destination already exists: {a.save_preset}")
 
     if not shutil.which("ffmpeg"):
         sys.exit("gloam needs ffmpeg (brew install ffmpeg, apt install ffmpeg, ...)")
@@ -976,18 +1697,40 @@ def main():
             fixed = tuple(max(4, int(n)) for n in a.size.lower().split("x"))
         except ValueError:
             sys.exit("--size wants WxH, like 60x20")
-    pal = a.palette or random.choice(NAMES)
-    hold, hue, speed = a.hold, a.hue % 360, max(0.1, a.speed)
+    shader = a.shader or ("sphere" if a.mod else "default")
+    preset = LAB_PRESETS.get(shader)
+    base_levels = bases_by_shader.setdefault(shader, {})
+    starting_palette, starting_hold = a.palette, a.hold
+    pal = starting_palette or ("powder" if preset else random.choice(NAMES))
+    hold = preset is not None if starting_hold is None else starting_hold
+    background_override = a.background
+    hue, speed = a.hue % 360, max(0.1, a.speed)
     bright = max(20, min(200, a.brightness))
     names = {n: v for v, n in REACT_LEVELS}
     try:
         react = names[a.react] if a.react in names else max(0.0, min(10.0, float(a.react)))
     except ValueError:
         sys.exit("--react wants a number from 0 to 10, or one of: " + ", ".join(names))
-    sat = max(0.0, min(1.5, a.colour))
-    keep_hue = 1 - max(0.0, min(1.0, a.white))
-    vignette = a.vignette
-    remembered_vignette = vignette or 0.45
+    react_band, react_effect = a.react_band, a.react_effect
+    band_names = tuple(REACT_BANDS)
+    colour = None if a.colour is None else max(0.0, min(1.5, a.colour))
+    white = None if a.white is None else max(0.0, min(1.0, a.white))
+    vignette_defaults = {"default": 0.0}
+    vignette_defaults.update({name: p.vignette_width for name, p in LAB_PRESETS.items() if p.vignette_width})
+
+    def preset_vignettes(shader_name, width, remembered_width):
+        values = {}
+        for name, default_width in vignette_defaults.items():
+            current_width = default_width if width is None else width
+            values[name] = (current_width, current_width or default_width or 0.45)
+        key = shader_name if shader_name in values else "default"
+        current, remembered = values[key]
+        if not current and remembered_width is not None:
+            values[key] = (current, remembered_width)
+        return values, key
+
+    vignettes, vignette_key = preset_vignettes(shader, a.vignette, saved_width)
+    vignette, remembered_vignette = vignettes[vignette_key]
 
     fd = sys.stdin.fileno()
     if not os.isatty(fd):
@@ -1005,6 +1748,21 @@ def main():
 
     saved = termios.tcgetattr(fd)
     out = open(sys.stdout.fileno(), "w", encoding="utf-8", closefd=False)
+    modulation = Modulation(a.mod)
+
+    def write_preset(path):
+        settings = {"shader": shader, "palette": pal, "hold": hold, "react": react,
+                    "react_band": react_band, "react_effect": react_effect, "speed": speed,
+                    "hue": hue, "brightness": bright, "vignette": vignette,
+                    "mod": [f"{route.parameter}={route.source}:{route.depth!r}" for route in modulation.routes]}
+        if colour is not None:
+            settings["colour"] = colour
+        if white is not None:
+            settings["white"] = white
+        if background_override is not None:
+            settings["background"] = "#{:02x}{:02x}{:02x}".format(*background_override)
+        save_preset(path, settings, remembered_vignette, base_levels)
+
     try:
         tty.setcbreak(fd)
         out.write(ESC + "[?1049h" + ESC + "[?25l" + ESC + "[2J")
@@ -1013,31 +1771,112 @@ def main():
         tick = 1.0 / a.fps
         nxt = last = time.monotonic()
         t = 0.0
+        sphere_gain = min(1.0, speed)
         reaction = Reaction()
+        spectrum = SpectrumReaction()
+        sphere_motion = sphere_reaction(react_band)
+        selected_motion = motion_reaction(react_effect, react_band)
+        mod_vignette = any(route.parameter == "vignette" for route in modulation.routes)
+        editor = ModEditor()
         new, sweep = None, 0.0
         change_at = time.monotonic() + CHANGE_EVERY
         note, note_until = "", 0.0
         view = "settings" if a.settings else None
         panel_page, previous_panel = 0, None
+        panel_moves = []
         redraw = False
         now_playing = not a.no_now_playing
         reader = Keys()
+        key_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        preset_prompt, preset_path, preset_error, previous_prompt = None, "", "", ""
+
+        def builtin_modulation():
+            return sphere_motion if shader == "sphere" and react_effect == "all" else selected_motion
+
+        def editable_routes(include_suggestion=True):
+            if modulation.routes:
+                return modulation.routes
+            builtin = builtin_modulation()
+            if builtin is not None:
+                return builtin.routes
+            return [ModRoute("phase", react_band, 1.8)] if include_suggestion else []
+
+        def make_field(cols, rows):
+            cw, ch = LAYOUTS[layout]
+            w, h = max(1, cols // cw), max(1, (rows - 1) * 2 // ch)
+            background = background_override or reader.background or (0, 0, 0)
+            sat = colour if colour is not None else preset.saturation if preset else 0.5
+            keep_hue = 1 - white if white is not None else 0.0 if preset else 0.5
+            if preset:
+                field = LabField(w, h, cw, ch, preset, sat, keep_hue, vignette, background)
+            else:
+                field = Field(w, h, cw, ch, sat, keep_hue, vignette, background)
+            return field, sat, keep_hue
+
         background_queried = False
-        if a.vignette and a.background is None:
-            # OSC 11 is read alongside keys, so unsupported terminals never delay startup.
-            out.write(ESC + "]11;?\x07")
-            out.flush()
-            background_queried = True
-        info_until = time.monotonic() + 6
+
+        def query_background():
+            nonlocal background_queried
+            if background_override is None and not background_queried:
+                # OSC 11 is read alongside keys, so unsupported terminals never delay startup.
+                out.write(ESC + "]11;?\x07")
+                out.flush()
+                background_queried = True
+
+        def apply_preset(options, width, bases):
+            nonlocal shader, preset, pal, hold, starting_palette, starting_hold, hue, speed, bright
+            nonlocal colour, white, background_override, react, react_band, react_effect
+            nonlocal vignettes, vignette_key, vignette, remembered_vignette, base_levels
+            nonlocal mod_vignette, sphere_motion, selected_motion, reaction, spectrum, sphere_gain
+            nonlocal new, sweep, t, change_at, view
+
+            shader = options.shader or ("sphere" if options.mod else "default")
+            preset = LAB_PRESETS.get(shader)
+            base_levels = bases_by_shader[shader] = bases
+            starting_palette, starting_hold = options.palette, options.hold
+            pal = starting_palette or ("powder" if preset else random.choice(NAMES))
+            hold = preset is not None if starting_hold is None else starting_hold
+            hue, speed = options.hue % 360, max(0.1, options.speed)
+            bright = max(20, min(200, options.brightness))
+            colour = None if options.colour is None else max(0, min(1.5, options.colour))
+            white = None if options.white is None else max(0, min(1, options.white))
+            background_override = options.background
+            react = max(0.0, min(10.0, float(options.react)))
+            react_band, react_effect = options.react_band, options.react_effect
+            vignettes, vignette_key = preset_vignettes(shader, options.vignette, width)
+            vignette, remembered_vignette = vignettes[vignette_key]
+            modulation.set_routes(options.mod)
+            modulation.reset_wave_phases()
+            mod_vignette = any(route.parameter == "vignette" for route in modulation.routes)
+            reaction, spectrum = Reaction(), SpectrumReaction()
+            sphere_motion, selected_motion = sphere_reaction(react_band), motion_reaction(react_effect, react_band)
+            sphere_gain = min(1.0, speed)
+            new, sweep, t = None, 0.0, 0.0
+            change_at = time.monotonic() + CHANGE_EVERY
+            editor.index = 0
+            editor.cancel(modulation.routes)
+            if preset is None and view == "mod":
+                view = None
+            if vignette or (preset and (mod_vignette or base_levels.get("vignette"))):
+                query_background()
+
+        def load_visualiser(path):
+            nonlocal bundled_index
+            loaded, _, width, bases = ap.preset_options(path, preset_defaults)
+            apply_preset(loaded, width, bases)
+            resolved = os.path.realpath(os.path.expanduser(path))
+            bundled_index = bundled_presets.index(resolved) if resolved in bundled_presets else None
+
+        if vignette or (preset and (mod_vignette or base_levels.get("vignette"))):
+            query_background()
+        help_until = info_until = time.monotonic() + 6
         retry_at = None
         while True:
             cols, rows = fixed or os.get_terminal_size()
             resized = (cols, rows) != size
             if resized:
                 size = (cols, rows)
-                cw, ch = LAYOUTS[layout]
-                field = Field(max(1, cols // cw), max(1, (rows - 1) * 2 // ch), cw, ch, sat, keep_hue,
-                              vignette, a.background or reader.background or (0, 0, 0))
+                field, sat, keep_hue = make_field(cols, rows)
                 renderer = Renderer(mode, layout, mini_char)
             while True:
                 left = nxt - time.monotonic()
@@ -1045,19 +1884,120 @@ def main():
                     left = min(left, 0.02)
                 r, _, _ = select.select([fd], [], [], max(0.0, left))
                 if r:
-                    for k in reader.feed(os.read(fd, 1024).decode("latin-1"), time.monotonic()):
-                        if k == "q":
+                    for k in reader.feed(key_decoder.decode(os.read(fd, 1024)), time.monotonic()):
+                        if preset_prompt:
+                            if k == "\x07":
+                                preset_prompt = None
+                            elif k in ("\r", "\n"):
+                                if not preset_path.strip():
+                                    preset_error = "Enter a filename or path."
+                                    continue
+                                try:
+                                    if preset_prompt == "w":
+                                        write_preset(preset_path)
+                                        note = f"Saved {preset_path}"
+                                    else:
+                                        load_visualiser(preset_path)
+                                        field, sat, keep_hue = make_field(cols, rows)
+                                        note = f"Loaded {preset_path}"
+                                    note_until = time.monotonic() + 2.5
+                                    preset_prompt = None
+                                except FileExistsError:
+                                    preset_error = "That file already exists. Choose another name."
+                                    continue
+                                except (OSError, ValueError, OverflowError) as error:
+                                    preset_error = str(error)
+                                    continue
+                            else:
+                                if k in ("\x7f", "\b"):
+                                    preset_path = preset_path[:-1]
+                                elif k == "\x15":
+                                    preset_path = ""
+                                elif len(k) == 1 and k.isprintable():
+                                    preset_path += k
+                                preset_error = ""
+                                continue
+                            previous_panel = None
+                            previous_prompt = ""
+                            renderer.previous = None
+                            redraw = True
+                            continue
+                        if k in ("left", "right"):
+                            forward = k == "right"
+                            if view == "mod" and editor.draft is None:
+                                k = "]" if forward else "["
+                            elif view in ("help", "settings"):
+                                k = "f" if forward else "b"
+                            elif view is None:
+                                if bundled_presets:
+                                    start = bundled_index if bundled_index is not None else (-1 if forward else 0)
+                                    bundled_index = (start + (1 if forward else -1)) % len(bundled_presets)
+                                    path = bundled_presets[bundled_index]
+                                    try:
+                                        load_visualiser(path)
+                                        field, sat, keep_hue = make_field(cols, rows)
+                                        name = os.path.splitext(os.path.basename(path))[0]
+                                        note = f"{name} preset  ({bundled_index + 1}/{len(bundled_presets)})"
+                                    except (OSError, ValueError, OverflowError) as error:
+                                        note = f"Couldn't load preset: {error}"
+                                else:
+                                    note = "No bundled presets found"
+                                note_until = time.monotonic() + 2.5
+                                continue
+                        if view == "mod" and (editor.draft is not None or k not in "quxswl?rR"):
+                            note_until = 0
+                            if editor.draft is None and k in "[]0":
+                                name = editable_routes()[editor.index].parameter
+                                default = field.parameter_base(name)
+                                if k == "0":
+                                    base_levels.pop(name, None)
+                                else:
+                                    lo, hi = MOD_LIMITS[name]
+                                    unit = 10 ** math.floor(math.log10((hi - lo) / 80))
+                                    ratio = (hi - lo) / (80 * unit)
+                                    step = unit * (5 if ratio >= 5 else 2 if ratio >= 2 else 1)
+                                    base = base_levels.get(name, default) + (step if k == "]" else -step)
+                                    base_levels[name] = max(lo, min(hi, round(base, 12)))
+                                    if name == "vignette" and base_levels[name]:
+                                        query_background()
+                            elif k == "\x07" and editor.draft is not None:
+                                editor.cancel(editable_routes())
+                            else:
+                                routes = editable_routes(k != "n" and not editor.adding)
+                                edited = editor.handle(k, routes)
+                                if edited is not None:
+                                    builtin = builtin_modulation()
+                                    if not modulation.routes and builtin is not None:
+                                        modulation.wave_phases[:] = builtin.wave_phases
+                                        modulation.levels = builtin.levels.copy()
+                                        modulation.peaks = builtin.peaks.copy()
+                                    modulation.set_routes(edited)
+                                    mod_vignette = any(route.parameter == "vignette" for route in edited)
+                                    if mod_vignette:
+                                        query_background()
+                                    if not edited:
+                                        editor.cancel(editable_routes())
+                                        note = "Built-in reaction active"
+                                        note_until = time.monotonic() + 2.5
+                            panel_page = 0
+                            continue
+                        if k == "q" and view is None:
                             return
-                        if k in "?s" or k == "x" and view:
-                            target = "help" if k == "?" else "settings" if k == "s" else None
+                        if k == "u" and preset is None:
+                            note = "Select a lab shader with g to edit mappings"
+                            note_until = time.monotonic() + 2.5
+                            continue
+                        if k in "?su" or k in "qx" and view:
+                            target = {"?": "help", "s": "settings", "u": "mod"}.get(k)
                             view = None if view == target else target
                             panel_page, previous_panel = 0, None
+                            panel_moves.clear()
                             redraw = True
                             renderer.previous = None
                             note_until = 0
                             continue
-                        if k == " " and view:
-                            panel_page += 1
+                        if view and k in " fb":
+                            panel_moves.append(-1 if k == "b" else 1)
                             continue
                         if k == "t":
                             now_playing = not now_playing
@@ -1065,10 +2005,33 @@ def main():
                             note = f"{'on' if now_playing else 'off'} now playing"
                             note_until = time.monotonic() + 2.5
                             continue
+                        if k in "wl":
+                            preset_prompt, preset_path, preset_error = k, "", ""
+                            note_until = 0
+                            continue
                         if k in "nb":
                             idx = (idx + (1 if k == "n" else -1)) % len(sources)
                             retry_at = None
                             player.play(sources[idx])
+                            continue
+                        if k in "gG":
+                            step = 1 if k == "g" else -1
+                            shader = SHADERS[(SHADERS.index(shader) + step) % len(SHADERS)]
+                            preset = LAB_PRESETS.get(shader)
+                            base_levels = bases_by_shader.setdefault(shader, {})
+                            pal = starting_palette or ("powder" if preset else random.choice(NAMES))
+                            hold = preset is not None if starting_hold is None else starting_hold
+                            new, sweep, t = None, 0.0, 0.0
+                            modulation.reset_wave_phases()
+                            sphere_motion.reset_wave_phases()
+                            change_at = time.monotonic() + CHANGE_EVERY
+                            vignette_key = shader if shader in vignettes else "default"
+                            vignette, remembered_vignette = vignettes[vignette_key]
+                            field, sat, keep_hue = make_field(cols, rows)
+                            if vignette or (preset and (mod_vignette or base_levels.get("vignette"))):
+                                query_background()
+                            note = f"{shader} shader"
+                            note_until = time.monotonic() + 2.5
                             continue
                         if k in "pP":
                             pal = ((new or NAMES[(NAMES.index(pal) + 1) % len(NAMES)]) if k == "p"
@@ -1086,10 +2049,8 @@ def main():
                                                            + (0.05 if k == ")" else -0.05))), 2)
                             if vignette:
                                 remembered_vignette = vignette
-                                if a.background is None and not background_queried:
-                                    out.write(ESC + "]11;?\x07")
-                                    out.flush()
-                                    background_queried = True
+                                query_background()
+                            vignettes[vignette_key] = vignette, remembered_vignette
                             field.set_vignette(vignette)
                             value = f"{vignette:.2f}" if vignette else "off"
                             note = f"{value} vignette  (v toggle, ( narrower, ) wider)"
@@ -1112,6 +2073,28 @@ def main():
                                 react = min([v for v in levels if v > react + 1e-9] or [levels[-1]])
                             else:
                                 react = max([v for v in levels if v < react - 1e-9] or [levels[0]])
+                        elif k in "aAeE":
+                            step = 1 if k.islower() else -1
+                            if preset and modulation.routes:
+                                if k in "aA":
+                                    routes = editor.handle(k, modulation.routes)
+                                    modulation.set_routes(routes)
+                                    route = routes[editor.index]
+                                    note = f"{route.source} drives {route.parameter}  (u edits mappings)"
+                                else:
+                                    note = "Custom modulation active  (u edits mappings)"
+                            elif k in "aA":
+                                react_band = band_names[(band_names.index(react_band) + step) % len(band_names)]
+                                reaction = Reaction()
+                                sphere_motion = sphere_reaction(react_band)
+                                selected_motion = motion_reaction(react_effect, react_band)
+                                note = f"{react_band} reaction band"
+                            else:
+                                react_effect = REACT_EFFECTS[(REACT_EFFECTS.index(react_effect) + step) % len(REACT_EFFECTS)]
+                                selected_motion = motion_reaction(react_effect, react_band)
+                                note = f"{react_effect} reaction effect"
+                            note_until = time.monotonic() + 2.5
+                            continue
                         elif k == "i":
                             info_until = time.monotonic() + 6
                             continue
@@ -1136,7 +2119,7 @@ def main():
                 if left <= 0:
                     break
             now = time.monotonic()
-            if a.background is None and reader.background is not None:
+            if background_override is None and reader.background is not None:
                 field.background = reader.background
             dt, last = min(0.25, now - last), now
             # Never catch up with a burst of frames after a slow render or write.
@@ -1158,9 +2141,30 @@ def main():
                 player.play(src)
 
             beat = analyser.update(player.samples(), dt, now)
-            pace, shape = reaction.update(analyser, beat, dt, react)
-
-            t += STEP * SITE_FPS * dt * speed * pace
+            custom_reaction = preset is not None and bool(modulation.routes)
+            active_modulation = modulation if custom_reaction else builtin_modulation()
+            amount = react
+            if shader == "sphere":
+                sphere_gain = ease(sphere_gain, min(1.0, speed), dt, 0.18)
+                amount *= sphere_gain
+            channel_gain = None
+            offsets = {}
+            if active_modulation is not None:
+                offsets = active_modulation.update(analyser, beat, dt, amount)
+                pace, shape = 1.0, None
+            else:
+                if react_effect == "colour":
+                    pace, shape = 1.0, None
+                    if amount:
+                        channel_gain = spectrum.update(analyser, dt, amount, react_band)
+                else:
+                    pace, shape = reaction.update(analyser, beat, dt, amount, react_band)
+                    pace, shape = reaction_effect(pace, shape, react_effect, bool(preset and preset.steady_motion))
+            for name, base in base_levels.items():
+                offsets[name] = offsets.get(name, 0) + base - field.parameter_base(name)
+            rate = modulated("speed", preset.speed if preset else STEP * SITE_FPS, offsets)
+            advance = rate * dt * speed * pace
+            t += advance
             if new is not None:
                 sweep += dt / SWEEP
                 if sweep >= 1:
@@ -1168,13 +2172,21 @@ def main():
                     change_at = now + CHANGE_EVERY
             elif not hold and now >= change_at:
                 new, sweep = NAMES[(NAMES.index(pal) + 1) % len(NAMES)], 0.0
-            colours, nums = field.colours(t, pal, new, sweep, hue, bright, shape,
-                                          numeric=layout == "num")
+            frame_options = {"numeric": layout == "num"}
+            if offsets:
+                frame_options["modulation"] = offsets
+            if preset is not None:
+                phases = (active_modulation or modulation).advance_wave_phases(preset, offsets, advance)
+                if phases is not None:
+                    frame_options["wave_phases"] = phases
+            if channel_gain is not None:
+                frame_options["channel_gain"] = channel_gain
+            colours, nums = field.colours(t, pal, new, sweep, hue, bright, shape, **frame_options)
 
             if now < note_until:
                 status = note
             elif now < info_until:
-                status = player.info()
+                status = ("? help  s settings  |  " if now < help_until else "") + player.info()
             elif not now_playing:
                 status = ""
             else:
@@ -1187,8 +2199,9 @@ def main():
                     status = f" {label}{short_name(src)}  {player.state}"
                     if retry_at is not None:
                         status += f"  (trying again in {int(retry_at - now) + 1}s)"
-            if view:
+            if view in ("help", "settings"):
                 entries = HELP_KEYS if view == "help" else (
+                    f"Shader: {shader}",
                     f"Palette: {pal}" + (f" -> {new}" if new else ""),
                     f"Palette hold: {'on' if hold else 'off'}",
                     f"Vignette: {vignette:.2f}" + (f" (off; saved {remembered_vignette:.2f})" if not vignette else ""),
@@ -1196,6 +2209,9 @@ def main():
                     f"Colour speed: {speed:.2g}x", f"Colour richness: {sat:.2g}",
                     f"Keep colour in highlights: {keep_hue:.2g}",
                     f"Reaction: {dict(REACT_LEVELS).get(react, f'{react:.2g}')} ({react:.2g})",
+                ) + (tuple(f"Modulation: {route}" for route in modulation.routes) if custom_reaction else (
+                    f"Reaction band: {react_band}", f"Reaction effect: {react_effect}",
+                )) + (
                     f"Volume: {player.vol * 100:.0f}%", f"Muted: {'yes' if player.muted else 'no'}",
                     f"Picture ahead: {player.ahead * 1000:.0f}ms", f"FPS cap: {a.fps:g}",
                     f"Layout: {layout}", f"Colour mode: {mode}", f"Size: {cols}x{rows}",
@@ -1204,24 +2220,65 @@ def main():
                     f"Now playing display: {'on' if now_playing else 'off'}",
                     f"Vignette background: {field.background}",
                 )
-                frame = render_panel("Gloam keys (?)" if view == "help" else "Gloam settings (s)",
+                if panel_moves or resized:
+                    capacity = max(1, rows - 2)
+                    last_page = (len(panel_lines(entries, max(1, cols))) - 1) // capacity
+                    panel_page = min(panel_page, last_page)
+                    for move in panel_moves:
+                        panel_page = max(0, min(panel_page + move, last_page))
+                    panel_moves.clear()
+                title = "Gloam keys (?)" if view == "help" else "Gloam settings (s)"
+                frame = render_panel(title,
                                      entries, cols, rows, panel_page, note if now < note_until else "")
                 changed_panel = frame != previous_panel or resized or redraw
                 previous_panel = frame
                 frame = frame if changed_panel else ""
             else:
-                frame = renderer.render(colours, nums, status, cols)
+                frame = renderer.render(colours, nums, "" if view == "mod" else status, cols)
+                if view == "mod":
+                    routes = editable_routes()
+                    feedback = ""
+                    if now < note_until:
+                        feedback = note
+                    elif not react:
+                        feedback = "Reaction off. Press r to turn it up."
+                    elif editor.draft is None:
+                        source = routes[editor.index].source
+                        level = (active_modulation.levels[source] if active_modulation is not None
+                                 else modulation_input(analyser, beat, source))
+                        label = ("Custom" if custom_reaction else
+                                 "Built-in" if active_modulation is not None else "Suggested")
+                        feedback = f"{label}  |  {source} input {level:.0%}"
+                    base = 0
+                    if editor.draft is None:
+                        name = routes[editor.index].parameter
+                        base = base_levels.get(name, field.parameter_base(name))
+                    overlay = editor.overlay(routes, cols, rows, feedback, base)
+                    if frame or overlay != previous_panel:
+                        frame += overlay
+                    previous_panel = overlay
+            if preset_prompt:
+                prompt = render_preset_prompt(preset_prompt, preset_path, preset_error, cols, rows)
+                if frame or prompt != previous_prompt:
+                    frame += prompt
+                previous_prompt = prompt
             write_frame(out, frame, clear=resized or redraw, sync=not a.no_sync)
             redraw = False
     except KeyboardInterrupt:
         pass
     finally:
+        ending_cleanly = sys.exc_info()[0] is None
         player.close()
         out.write(ESC + "[?2026l" + ESC + "[0m" + ESC + "[?25h" + ESC + "[?1049l")
         out.flush()
         termios.tcsetattr(fd, termios.TCSADRAIN, saved)
         if goodbye:
             print(goodbye, file=sys.stderr)
+        if a.save_preset and ending_cleanly:
+            try:
+                write_preset(a.save_preset)
+            except (OSError, ValueError) as e:
+                sys.exit(f"could not save preset {a.save_preset!r}: {e}")
 
 
 if __name__ == "__main__":

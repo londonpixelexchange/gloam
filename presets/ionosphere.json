@@ -1,0 +1,24 @@
+{
+  "format": "gloam-preset",
+  "version": 1,
+  "settings": {
+    "shader": "aurora-curtain",
+    "palette": "powder",
+    "hold": true,
+    "speed": 0.86,
+    "react": 1.6,
+    "vignette": 0.53,
+    "mod": [
+      "band-frequency=bass:0.28",
+      "warp-strength=mids:0.055",
+      "carrier-phase-b=treble:0.58"
+    ]
+  },
+  "remembered_vignette": 0.53,
+  "base_levels": {
+    "bias-r": -1.43,
+    "bias-g": -1.58,
+    "bias-b": -3.73,
+    "scale": 1.06
+  }
+}
