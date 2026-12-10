@@ -6,6 +6,22 @@ Gloam plays internet radio and local audio in the terminal. Its visualiser react
 
 ## Install
 
+### macOS and Linux with Homebrew
+
+On macOS 13 or later, or on 64-bit glibc Linux with Homebrew already installed:
+
+```sh
+brew install londonpixelexchange/tap/gloam
+gloam --version
+```
+
+To upgrade an existing installation:
+
+```sh
+brew update
+brew upgrade londonpixelexchange/tap/gloam
+```
+
 ### Precompiled binaries
 
 Download the matching `.tar.gz` from the [releases page](https://github.com/londonpixelexchange/gloam/releases). Available archives vary by release. On Debian-based ARM systems, `dpkg --print-architecture` reports `armhf` for a 32-bit installation and `arm64` for a 64-bit one.
@@ -31,22 +47,6 @@ install -m 755 "${archive%.tar.gz}/gloam" "$HOME/.local/bin/gloam"
 ```
 
 If `~/.local/bin` is on your `PATH`, run `gloam` from any directory. Otherwise, run `~/.local/bin/gloam` directly.
-
-### macOS and Linux with Homebrew
-
-On macOS 13 or later, or on 64-bit glibc Linux with Homebrew already installed:
-
-```sh
-brew install londonpixelexchange/tap/gloam
-gloam --version
-```
-
-To upgrade an existing installation:
-
-```sh
-brew update
-brew upgrade londonpixelexchange/tap/gloam
-```
 
 ## Play something
 
